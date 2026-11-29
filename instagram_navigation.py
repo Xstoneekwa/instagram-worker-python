@@ -35295,11 +35295,14 @@ def visual_verify_post_liked(
             and not _surface_continuity_reason()
         )
         if ok_h and xml_safe:
-            return _finish_success(
+            result = _finish_success(
                 hierarchy_method or "hierarchy_unlike_button",
                 0.76,
                 attempt=int(fail_snap["attempts_count"]),
             )
+            if kwargs.get("collect_comment_caption") is True:
+                result["comment_verified_xml"] = hierarchy
+            return result
         if hierarchy and identity.get("story_or_highlight_detected"):
             fail_snap["semantic_result"] = "story_or_highlight_detected"
         elif hierarchy and not candidate_exact:
@@ -37771,6 +37774,7 @@ def visual_return_to_profile_from_post(
     expected_profile_username: str | None = None,
     initial_hierarchy_xml: str = "",
     open_surface_kind: str = "post",
+    before_post_back: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Recover one proved post/story depth to the exact candidate profile.
 
@@ -37899,6 +37903,8 @@ def visual_return_to_profile_from_post(
                 "failure_reason": "transparent_modal_without_proven_prompt_no_back",
             }
 
+    if before_post_back and open_surface_kind == "post" and not base_out["not_now_clicked"]:
+        before_post_back()
     try:
         d.press("back")
         base_out["back_count"] = 1
@@ -59054,6 +59060,7 @@ def run_post_follow_post_likes_phase(
     candidate_profile_context: dict[str, Any] | None = None,
     expected_stage_binding: dict[str, Any] | None = None,
     ordering_v2_post_first_context: dict[str, Any] | None = None,
+    open_like_ack: Callable[[dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
     """
     Post-follow: like recent post(s) on the open candidate profile (V1: single post).
@@ -59490,6 +59497,9 @@ def run_post_follow_post_likes_phase(
 
     budget_s = float(_cfg_snap["budget_s"])
     budget_s = max(3.0, min(budget_s, 30.0))
+    comment_preview_enabled = bool(open_like_ack and authoritative_binding
+                                   and follow_success_verified and not ordering_v2_post_first and not skipped_tap)
+
 
     target_count = _post_follow_post_likes_count_from_range(str(_cfg_snap["count_range"]))
     if total_lim > 0:
@@ -60266,6 +60276,7 @@ def run_post_follow_post_likes_phase(
     attempted_count = 0
 
     for post_idx in range(target_count):
+        before_post_back = None
         if (time.perf_counter() - t_all) > budget_s:
             out["like_budget_exhausted_before_attempt"] = attempted_count == 0
             break
@@ -61722,6 +61733,12 @@ def run_post_follow_post_likes_phase(
                     ),
                     "likes_perf_post_open": dict(_viewer),
                 }
+                if comment_preview_enabled:
+                    _canary_preopened_out["post_open_intent"] = _intent_dispatch.get("intent_payload")
+                    _canary_preopened_out["comment_cell_indices"] = (
+                        _canary_grid_evidence.get("absolute_row_index"),
+                        _canary_grid_evidence.get("absolute_column_index"),
+                    )
                 log(
                     "info",
                     "follow_60s_post_grid_evidence_safe_direct_completed",
@@ -62957,6 +62974,10 @@ def run_post_follow_post_likes_phase(
                             "post_open_intent": intent_dispatch.get(
                                 "intent_payload"
                             ),
+                            **({"comment_cell_indices": (
+                                proof_metadata.get("absolute_row_index"),
+                                proof_metadata.get("absolute_column_index"),
+                            )} if comment_preview_enabled else {}),
                             "post_open_stage_provenance": stage_provenance,
                             "likes_perf_post_open": dict(viewer_direct),
                         }
@@ -63698,6 +63719,7 @@ def run_post_follow_post_likes_phase(
                 post_tap_screenshot_path=like_out.get("post_tap_screenshot_path"),
                 pre_tap_like_button_bounds=like_out.get("like_button_bounds"),
                 like_button_state_before=like_out.get("like_button_state_before"),
+                **({"collect_comment_caption": True} if comment_preview_enabled and post_idx == 0 else {}),
             )
             timings[f"verify_post_{post_idx}_ms"] = round(
                 (time.perf_counter() - t_ver) * 1000, 2
@@ -63747,6 +63769,34 @@ def run_post_follow_post_likes_phase(
             except Exception:
                 pass
             if liked_verified:
+                if comment_preview_enabled and post_idx == 0:
+                    from ai_comment_premium import first_cell, select_committed_open_preview
+
+                    caption_xml = ver.pop("comment_verified_xml", "")
+                    out["ai_comment_preview"] = "skip_first_post_unproven"
+                    if (target_count == 1 and caption_xml and like_out.get("real_tap_sent") is True
+                            and post_identity_confirmed and not device_action_latch.stop_requested()
+                            and first_cell(open_out, authoritative_binding, cand, pkg)):
+                        out["ai_comment_preview"] = "skip_like_ack_unavailable"
+                        try:
+                            ack = open_like_ack({
+                                "liked_count": 1, "real_tap_sent": True, "fresh_like_verified": True,
+                                "like_action_state": "LIKE_ACTION_PERFORMED_NOW", "post_like_mode": "profile_grid_single_v1",
+                            })
+                        except Exception:
+                            ack = None
+
+                        if ack is not None:
+                            def before_post_back():
+                                try:
+                                    if device_action_latch.stop_requested():
+                                        return
+                                    scope, future = ack
+                                    deadline = time.monotonic() + min(0.002, budget_s - (time.perf_counter() - t_all))
+                                    reason, _ = select_committed_open_preview(future, scope, caption_xml, cand, pkg, deadline)
+                                    out["ai_comment_preview"] = reason
+                                except Exception:
+                                    out["ai_comment_preview"] = "skip_like_ack_unavailable"
                 log(
                     "info",
                     "post_follow_post_like_verify_success",
@@ -63858,6 +63908,7 @@ def run_post_follow_post_likes_phase(
         _t_ret_ok0 = time.perf_counter()
         ret_ok = visual_return_to_profile_from_post(
             d,
+            **({"before_post_back": before_post_back} if before_post_back else {}),
             source_profile_username=src,
             expected_profile_username=cand,
             initial_hierarchy_xml=str(
@@ -64330,6 +64381,7 @@ def run_visual_candidate_post_follow_phase(
     follow_state_after: str,
     skipped_tap: bool,
     det: dict[str, Any] | None,
+    open_like_ack: Callable[[dict[str, Any]], Any] | None = None,
     session_likes_used: int = 0,
     own_unified_xml_list: bool = False,
     follow_context: Any | None = None,
@@ -65361,6 +65413,7 @@ def run_visual_candidate_post_follow_phase(
                     if isinstance(post_mute_checkpoint, dict)
                     else candidate_profile_context
                 ),
+                **({"open_like_ack": open_like_ack} if open_like_ack else {}),
                 expected_stage_binding=dict(stage_binding or {}),
             )
             if (

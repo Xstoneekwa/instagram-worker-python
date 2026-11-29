@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -231,10 +232,30 @@ def journal_stage(
                 payload_json, time.monotonic(),
             ),
         )
+        inserted = cur.rowcount == 1
+        if (not inserted and stage == "like_verified"
+                and cleaned_payload.get("phase_outcome") in {"success", "failed_safe_continue"}
+                and isinstance(cleaned_payload.get("timings_ms"), dict)):
+            # The ordinary terminal callback arrives after the early journal write.
+            # Join the newly observed facts to the same locally bound receipt.
+            conn.execute(
+                """
+                update post_follow_stage_receipts
+                set payload_json=json_patch(payload_json, ?)
+                where account_id=? and original_run_id=? and original_request_id=? and action_id_hash=?
+                  and stage='like_verified' and candidate_username=? and source_profile=?
+                  and attempt_id=? and business_session_id=?
+                  and json_extract(payload_json,'$.ai_comment_open_like_v1')=1
+                  and json_type(payload_json,'$.phase_outcome') is null
+                """,
+                (json.dumps({key: cleaned_payload[key] for key in ("phase_outcome", "timings_ms")}),
+                 values["account_id"], values["original_run_id"], values["original_request_id"], digest,
+                 values["candidate_username"], values["source_profile"], int(attempt_id), values["business_session_id"]),
+            )
         conn.commit()
     return {
         "ok": True,
-        "inserted": cur.rowcount == 1,
+        "inserted": inserted,
         "action_id_hash": digest,
         "idempotency_key": idempotency_key,
         "cycle_complete": cycle_complete,
@@ -273,6 +294,58 @@ def _load_groups(path: Path = DEFAULT_PATH) -> list[list[dict[str, Any]]]:
         }
         grouped[(row[1], row[2], row[5])].append(record)
     return list(grouped.values())
+
+
+
+def _wire_open_prefix(group):
+    stages = []
+    for row in group:
+        payload = dict(row["payload"])
+        if row["stage"] == "like_verified":
+            for marker in ("ai_comment_open_like_v1", "ai_comment_ct", "ai_comment_lease_fingerprint",
+                           "ai_comment_open_event_id", "phase_outcome", "timings_ms"):
+                payload.pop(marker, None)
+        stages.append({"stage": row["stage"], "event_at": row["event_at"], "payload": payload})
+    return stages
+
+
+def journal_open_like_prefix(binding, source, lease, facts, *, path=DEFAULT_PATH):
+    """Offer only the ordered, locally verified prefix of this work."""
+    account, run, request, action = (
+        binding[k] for k in ("account_id", "run_id", "request_id", "action_id")
+    )
+    def group_for_work():
+        return next((group for group in _load_groups(path)
+                     if (group[0]["account_id"], group[0]["original_run_id"],
+                         group[0]["original_request_id"], group[0]["action_id"]) ==
+                        (account, run, request, action)), [])
+    mute = group_for_work()
+    if [row["stage"] for row in mute] != ["mute_posts_verified", "mute_stories_verified"]:
+        return None
+    if not all(row["payload"].get(k) == binding[k] for row in mute
+               for k in ("binding_kind", "control_id", "worker_sha")):
+        return None
+    marker = hashlib.sha256(f"{lease}:{account}:{run}:{action}".encode()).hexdigest()
+    from datetime import datetime, timezone
+
+    receipt = journal_stage(
+        account_id=account, original_run_id=run, request_id=request, action_id=action,
+        candidate_username=binding["candidate_username"], source_profile=source,
+        stage="like_verified", attempt_id=binding["attempt_id"],
+        business_session_id=binding["business_session_id"],
+        verified_at=datetime.now(timezone.utc).isoformat(),
+        payload={**facts, "action_id": action, "visual_candidate_id": action,
+                 **{key: binding[key] for key in ("binding_kind", "control_id", "worker_sha")},
+                 "ai_comment_open_like_v1": True, "ai_comment_ct": binding["source_target_id"],
+                 "ai_comment_lease_fingerprint": marker},
+        path=path,
+    )
+    if not receipt["inserted"]:
+        return None
+    group = group_for_work()
+    if [row["stage"] for row in group] != [*VALID_STAGES[:3]]:
+        return None
+    return group[-1], _wire_open_prefix(group)
 
 
 def pending_count(path: Path = DEFAULT_PATH) -> int:
@@ -372,17 +445,42 @@ def _active_pending_count(
     return total
 
 
-def _delete_confirmed(group: list[dict[str, Any]], path: Path) -> None:
+def _delete_confirmed(
+    group: list[dict[str, Any]], path: Path, closed_like_id: str | None = None,
+    *, original_fingerprint: str | None = None, require_no_return: bool = False,
+) -> bool:
     first = group[0]
+    work = (first["account_id"], first["original_run_id"], first["action_id_hash"])
     with _connect(path) as conn:
-        conn.execute(
+        # The transport can yield between taking the snapshot and retiring it. An
+        # early Like appended meanwhile must retain its Mute siblings for replay.
+        cur = conn.execute(
             """
             delete from post_follow_stage_receipts
             where account_id=? and original_run_id=? and action_id_hash=?
-            """,
-            (first["account_id"], first["original_run_id"], first["action_id_hash"]),
+              and not exists (
+                select 1 from post_follow_stage_receipts pending
+                 where pending.account_id=? and pending.original_run_id=? and pending.action_id_hash=?
+                   and (
+                     (? and (pending.stage='return_ct_exact' or (pending.stage='like_verified'
+                       and json_type(pending.payload_json,'$.phase_outcome') is not null))) or
+                     (pending.stage='like_verified'
+                      and json_extract(pending.payload_json, '$.ai_comment_open_like_v1')=1
+                      and (case
+                        when json_extract(pending.payload_json, '$.ai_comment_open_event_id') is not null
+                        then json_extract(pending.payload_json, '$.ai_comment_open_event_id') is ?
+                        else ? is not null and json_extract(pending.payload_json, '$.ai_comment_lease_fingerprint') is ?
+                      end) is not true)
+                   )
+              )
+            """, (*work, *work, require_no_return, closed_like_id, original_fingerprint, original_fingerprint),
         )
+        remaining = cur.rowcount == 0 and conn.execute(
+            "select 1 from post_follow_stage_receipts where account_id=? and original_run_id=? and action_id_hash=? limit 1",
+            work,
+        ).fetchone()
         conn.commit()
+    return not remaining
 
 
 def _mark_delivery_attempt(group: list[dict[str, Any]], path: Path) -> None:
@@ -422,6 +520,10 @@ def _mark_delivery_error(
 def flush_pending(
     *,
     active_binding: dict[str, Any],
+    finalize_open_like: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any] | None] | None = None,
+    recover_open_like: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any] | None] | None = None,
+    recovery_source_request_id: str | None = None,
+    recovery_source_run_id: str | None = None,
     action_id_hash_value: str = "",
     path: Path = DEFAULT_PATH,
 ) -> dict[str, Any]:
@@ -430,6 +532,7 @@ def flush_pending(
     groups = _load_groups(path)
     flushed = 0
     ledger_acks: list[dict[str, Any]] = []
+    recovery_requests = {binding["request_id"], recovery_source_request_id}
     historical_receipts = 0
     other_account_receipts = 0
     other_action_receipts = 0
@@ -472,6 +575,58 @@ def flush_pending(
                 "reason": "follow60_receipt_control_id_missing",
                 "flushed": flushed,
             }
+        open_like = next((row for row in group if row["stage"] == "like_verified"
+                          and row["payload"].get("ai_comment_open_like_v1") is True), None)
+
+        reconciled_event = None
+        current_work = (
+            receipt_binding["control_id"] == binding["control_id"]
+            and not _active_binding_mismatch_reason(receipt_binding, binding)
+        )
+        recovery_target = (
+            first["original_request_id"] in recovery_requests
+            or first["original_run_id"] == recovery_source_run_id
+        )
+        if (open_like and recover_open_like and recovery_target
+                and (not return_ct_present or open_like["payload"].get("phase_outcome"))):
+            payload = open_like["payload"]
+            try:
+                resolution = recover_open_like(open_like, _wire_open_prefix([r for r in group if r["stage"] != "return_ct_exact"]))
+            except Exception:
+                resolution = None
+            if isinstance(resolution, dict) and (
+                resolution.get("account"), resolution.get("request"), resolution.get("run"),
+                resolution.get("action_hash"),
+            ) == (
+                first["account_id"], first["original_request_id"], first["original_run_id"],
+                first["action_id_hash"],
+            ):
+                disposition = resolution.get("state")
+                event = resolution.get("event")
+                exact_event = (
+                    isinstance(event, str) and re.fullmatch(r"[0-9a-f-]{36}", event)
+                    and payload.get("ai_comment_open_event_id") in (None, event)
+                )
+                if disposition == "INTERRUPTED_BEFORE_RETURN_OBSERVED" and exact_event and not return_ct_present:
+                    if _delete_confirmed(group, path, event,
+                                         original_fingerprint=payload.get("ai_comment_lease_fingerprint"),
+                                         require_no_return=True):
+                        flushed += 1
+                        continue
+                elif disposition == "RETURN_DIAGNOSTICS_PRESERVED" and exact_event:
+                    reconciled_event = event
+                no_historical_commit = disposition == "NO_COMMITTED_LIKE" and event is None
+                if not current_work and (no_historical_commit or reconciled_event):
+                    # Only the original certified binding delivers historical UI
+                    # proofs. Keep them intact while the admitted run resumes.
+                    historical_receipts += len(group)
+                    continue
+            if not (reconciled_event or (current_work and payload.get("phase_outcome"))):
+                return {
+                    "ok": False, "reason": "ai_comment_open_like_terminal_pending",
+                    "flushed": flushed, "pending": pending_count(path),
+                    "retained_for_idempotent_recovery": True,
+                }
         if receipt_binding["control_id"] != binding["control_id"]:
             historical_receipts += len(group)
             log(
@@ -501,6 +656,31 @@ def flush_pending(
         if action_hash and str(first["action_id_hash"]).lower() != action_hash:
             other_action_receipts += len(group)
             continue
+        # A prefix can already be committed while the return outcome is still unknown.
+        # The ordinary composite acknowledges stages even without Return CT, then deletes
+        # the group. Only the dedicated terminal reconciliation can release a marked group.
+        closed = {"terminal": True, "event": reconciled_event} if reconciled_event else None
+        if open_like:
+            payload = open_like["payload"]
+            if not closed and finalize_open_like and payload.get("phase_outcome") and isinstance(payload.get("timings_ms"), dict):
+                try:
+                    closed = finalize_open_like(open_like, _wire_open_prefix([r for r in group if r["stage"] != "return_ct_exact"]))
+                except Exception:
+                    closed = None
+            expected_event = payload.get("ai_comment_open_event_id")
+            if not (
+                isinstance(closed, dict) and closed.get("terminal") is True
+                and isinstance(closed.get("event"), str)
+                and (closed["event"] == expected_event if expected_event else
+                     payload.get("ai_comment_lease_fingerprint") and re.fullmatch(r"[0-9a-f-]{36}", closed["event"]))
+            ):
+                return {
+                    "ok": False,
+                    "reason": "ai_comment_open_like_terminal_pending",
+                    "flushed": flushed,
+                    "pending": _active_pending_count(groups, active_binding=binding, action_id_hash_value=action_hash),
+                    "retained_for_idempotent_recovery": True,
+                }
         _mark_delivery_attempt(group, path)
         try:
             import supabase_client
@@ -662,7 +842,14 @@ def flush_pending(
                     "flushed": flushed,
                 }
             ledger_acks.append(dict(ledger_out))
-        _delete_confirmed(group, path)
+        closed_like_id = closed["event"] if closed else None
+        fingerprint = open_like["payload"].get("ai_comment_lease_fingerprint") if open_like else None
+        if not _delete_confirmed(group, path, closed_like_id, original_fingerprint=fingerprint):
+            return {
+                "ok": False, "reason": "ai_comment_open_like_terminal_pending",
+                "flushed": flushed, "pending": pending_count(path),
+                "retained_for_idempotent_recovery": True,
+            }
         flushed += 1
         log(
             "info", "follow_60s_post_follow_composite_persisted_v2",

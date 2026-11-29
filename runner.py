@@ -13060,6 +13060,31 @@ def _target_availability_existing_proof_fields(
     }
 
 
+
+def _flush_startup_follow60_outbox(binding, resume_policy):
+    import post_follow_stage_outbox
+    from ai_comment_premium import reconcile_open_like
+
+    worker = _run_control_dispatcher_worker_id()
+    args = (binding["account_id"], binding["request_id"], worker)
+    try:
+        lease = _device_lock_token_for_initial_gate(*args)
+    except PreDeviceGateRejected:
+        # The existing replay stays authoritative for unmarked groups.
+        return post_follow_stage_outbox.flush_pending(active_binding=binding)
+    policy = resume_policy or {}
+    source_request = policy.get("source_request_id") or policy.get("parent_request_id")
+    return post_follow_stage_outbox.flush_pending(
+        active_binding=binding,
+        recovery_source_request_id=source_request,
+        recovery_source_run_id=policy.get("prior_run_id"),
+        finalize_open_like=lambda row, stages: reconcile_open_like(row, worker=worker, lease=lease, stages=stages),
+        recover_open_like=lambda row, stages: reconcile_open_like(
+            row, worker=worker, lease=lease, request=binding["request_id"], run=binding["run_id"], stages=stages,
+        ),
+    )
+
+
 def _run_followers_list_engine_session(
     d,
     *,
@@ -24489,6 +24514,25 @@ def _run_followers_list_engine_session(
                         _pf_follow_mutation_state = "follow_pending"
                     else:
                         _pf_follow_mutation_state = "not_started"
+                _ai_comment_kwargs = {}
+                if (
+                    os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1"
+                    and _pf_expected_stage_binding and _pf_follow_ok
+                    and _follow_persist_ok is True and not _ordering_v2.get("selected")
+                    and not (follow_out or {}).get("skipped_tap")
+                    and (_follow_persistence_ctx or {}).get("action_id") == _pf_expected_stage_binding["action_id"]
+                ):
+                    from ai_comment_premium import begin_open_like
+
+                    _comment_worker = _run_control_dispatcher_worker_id()
+                    try:
+                        _comment_lease = _device_lock_token_for_initial_gate(account_id, run_request_id, _comment_worker)
+                    except PreDeviceGateRejected:
+                        _comment_lease = None
+                    if _comment_lease:
+                        _ai_comment_kwargs["open_like_ack"] = lambda facts: begin_open_like(
+                            _pf_expected_stage_binding, source_profile_username, _comment_worker, _comment_lease, facts,
+                        )
                 _pf = run_visual_candidate_post_follow_phase(
                     d,
                     pkg=pkg,
@@ -24506,6 +24550,7 @@ def _run_followers_list_engine_session(
                     bound_commercial_policy_revision=session_commercial_policy_revision,
                     stage_persist_callback=_pf_stage_persist_callback,
                     expected_stage_binding=_pf_expected_stage_binding,
+                    **_ai_comment_kwargs,
                     precompleted_like_result=(
                         dict(_ordering_v2.get("precompleted_like_result") or {})
                         if _ordering_v2.get("selected") is True
@@ -24592,8 +24637,16 @@ def _run_followers_list_engine_session(
                                 or ""
                             ),
                         }
+                        _finalize_kwargs = {}
+                        if _ai_comment_kwargs:
+                            from ai_comment_premium import reconcile_open_like
+
+                            _finalize_kwargs["finalize_open_like"] = lambda row, stages: reconcile_open_like(
+                                row, worker=_comment_worker, lease=_comment_lease, stages=stages,
+                            )
                         _follow60_composite_flush = post_follow_stage_outbox.flush_pending(
                             active_binding=_active_outbox_binding,
+                            **_finalize_kwargs,
                             action_id_hash_value=post_follow_stage_outbox.action_id_hash(
                                 str((_follow_persistence_ctx or {}).get("action_id") or "")
                             ),
@@ -27038,14 +27091,14 @@ def _main_impl() -> int:
                     try:
                         import post_follow_stage_outbox
 
-                        _startup_replay = post_follow_stage_outbox.flush_pending(
-                            active_binding={
+                        _startup_replay = _flush_startup_follow60_outbox(
+                            {
                                 "account_id": str(account_id or ""),
                                 "run_id": str(run_id or ""),
                                 "request_id": str(run_request_id or ""),
                                 "control_id": str(_binding_claim.control_id or ""),
                                 "worker_sha": _worker_sha,
-                            },
+                            }, resume_policy=_canary_resume_policy,
                         )
                     except Exception as _startup_replay_exc:
                         _startup_replay = {
@@ -27315,15 +27368,15 @@ def _main_impl() -> int:
             _follow60_persistence_binding_ready = True
             import post_follow_stage_outbox
 
-            _startup_replay = post_follow_stage_outbox.flush_pending(
-                active_binding={
+            _startup_replay = _flush_startup_follow60_outbox(
+                {
                     "binding_kind": "mainline",
                     "account_id": str(account_id or ""),
                     "run_id": str(run_id or ""),
                     "request_id": str(run_request_id or ""),
                     "control_id": str(run_id or ""),
                     "worker_sha": _worker_sha,
-                },
+                }, resume_policy=_canary_resume_policy,
             )
             if not bool(_startup_replay.get("ok")):
                 log(
