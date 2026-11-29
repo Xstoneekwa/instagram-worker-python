@@ -3,6 +3,8 @@ on: [push, pull_request]
 jobs:
   follow60-lock-v3:
     runs-on: ubuntu-24.04
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     permissions:
       contents: read
     environment:
@@ -20,7 +22,6 @@ jobs:
         run: python -m pip install cryptography
       - name: Verify protected scope and admit the exact signed candidate
         env:
-          PYTHONDONTWRITEBYTECODE: "1"
           FOLLOW60_MANIFEST_1: ${{ secrets.FOLLOW60_MANIFEST_1 }}
           FOLLOW60_MANIFEST_2: ${{ secrets.FOLLOW60_MANIFEST_2 }}
           FOLLOW60_MANIFEST_3: ${{ secrets.FOLLOW60_MANIFEST_3 }}
