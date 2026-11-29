@@ -2,29 +2,82 @@ name: Follow60 Mainline Lock
 on: [push, pull_request]
 jobs:
   follow60-lock-v3:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    environment:
+      name: follow60-ci-ai-comment-premium-v1
+      deployment: false
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Exact HEAD protected-scope verification
-        run: python3 scripts/verify-follow60-mainline-lock-v3.py
-      - name: Exact-candidate deployment admission
-        run: python3 scripts/verify-follow60-deployment-candidate-v1.py
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9.25"
+      - name: Install signature verification dependency
+        run: python -m pip install cryptography
+      - name: Verify protected scope and admit the exact signed candidate
+        env:
+          FOLLOW60_MANIFEST_1: ${{ secrets.FOLLOW60_MANIFEST_1 }}
+          FOLLOW60_MANIFEST_2: ${{ secrets.FOLLOW60_MANIFEST_2 }}
+          FOLLOW60_MANIFEST_3: ${{ secrets.FOLLOW60_MANIFEST_3 }}
+          FOLLOW60_MANIFEST_4: ${{ secrets.FOLLOW60_MANIFEST_4 }}
+          FOLLOW60_MANIFEST_SIGNATURE: ${{ secrets.FOLLOW60_MANIFEST_SIGNATURE }}
+        run: |
+          python - <<'PY'
+          import base64
+          import binascii
+          import gzip
+          import io
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+
+          revision = os.environ["GITHUB_SHA"]
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != revision:
+              raise SystemExit("Follow60: checkout does not match the workflow SHA")
+
+          chunks = [os.environ.pop(f"FOLLOW60_MANIFEST_{index}") for index in range(1, 5)]
+          signature = os.environ.pop("FOLLOW60_MANIFEST_SIGNATURE")
+          if any(not chunk or len(chunk) > 40_000 for chunk in chunks) or len(signature) != 88:
+              raise SystemExit("Follow60: missing or invalid signed candidate evidence")
+          try:
+              compressed = base64.b64decode("".join(chunks), validate=True)
+              with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+                  manifest_bytes = stream.read(1_000_001)
+              signature_bytes = base64.b64decode(signature, validate=True)
+          except (binascii.Error, EOFError, OSError, ValueError):
+              raise SystemExit("Follow60: signed candidate evidence decoding failed") from None
+          if not 0 < len(manifest_bytes) <= 1_000_000 or len(signature_bytes) != 64:
+              raise SystemExit("Follow60: invalid signed candidate evidence length")
+
+          with TemporaryDirectory(prefix="follow60-certification-", dir=os.environ["RUNNER_TEMP"]) as scratch:
+              manifest = Path(scratch) / "manifest.json"
+              detached_signature = Path(scratch) / "manifest.sig"
+              manifest.write_bytes(manifest_bytes)
+              detached_signature.write_bytes(signature_bytes)
+              args = ["--revision", revision, "--manifest", str(manifest), "--signature", str(detached_signature)]
+              subprocess.check_call([sys.executable, "scripts/verify-follow60-mainline-lock-v3.py", *args])
+              subprocess.check_call([sys.executable, "scripts/verify-follow60-deployment-candidate-v1.py", *args])
+          PY
       - name: Lock self-tests
-        run: python3 -m unittest -q tests.test_follow60_mainline_lock_v3 tests.test_follow60_deployment_gate_v1 tests.test_follow60_change_protocol_v1 tests.test_follow60_signature_commit_protocol_v2
+        run: python -m unittest -q tests.test_follow60_mainline_lock_v3 tests.test_follow60_deployment_gate_v1 tests.test_follow60_change_protocol_v1 tests.test_follow60_signature_commit_protocol_v2
   follow60-promotion-matrix:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: "3.9.25"
           cache: pip
       - name: Install Worker test dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt cryptography
       - name: Historical Follow60 promotion matrix
         run: python -m unittest -q tests.test_follow60_v2_mainline_v1 tests.test_follow60_mainline_business_session_binding_v1 tests.test_instagram_list_continuation_contract tests.test_target_followers_progressive_resume_v2 tests.test_follow60_surface_driven_return_ct_v1 tests.test_post_viewer_story_highlight_identity_guard
       - name: Resume state schema and Python API contracts (including lazy human claim)
@@ -40,8 +93,14 @@ jobs:
       - name: Runtime and dispatcher fail-closed self-tests
         run: python3 -m unittest -q tests.test_follow60_mainline_lock_v3
   follow60-performance-gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9.25"
+          cache: pip
+      - name: Install Worker test dependencies
+        run: python -m pip install -r requirements.txt
       - name: CT Resume performance gate
-        run: python3 scripts/benchmark-follow60-ct-resume-reacquisition.py
+        run: python scripts/benchmark-follow60-ct-resume-reacquisition.py
