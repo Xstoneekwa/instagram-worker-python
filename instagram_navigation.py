@@ -63548,6 +63548,8 @@ def run_post_follow_post_likes_phase(
             _likes_perf_ctx["already_liked_decision_reused"] = False
             _likes_perf_ctx["already_liked_recheck_reason"] = "runner_primary_precheck"
         if al_pre.get("already_liked"):
+            if comment_preview_enabled and post_idx == 0:
+                out["ai_comment_trace"] = {"reason": "skip_already_liked"}
             out["like_action_state"] = "POST_ALREADY_LIKED_NO_ACTION"
             out["real_tap_sent"] = False
             out["fresh_like_verified"] = False
@@ -63770,14 +63772,16 @@ def run_post_follow_post_likes_phase(
                 pass
             if liked_verified:
                 if comment_preview_enabled and post_idx == 0:
-                    from ai_comment_premium import first_cell, select_committed_open_preview
+                    from ai_comment_premium import first_cell, observe_committed_open_preview
 
                     caption_xml = ver.pop("comment_verified_xml", "")
                     out["ai_comment_preview"] = "skip_first_post_unproven"
+                    out["ai_comment_trace"] = {"reason": "skip_first_post_unproven"}
                     if (target_count == 1 and caption_xml and like_out.get("real_tap_sent") is True
                             and post_identity_confirmed and not device_action_latch.stop_requested()
                             and first_cell(open_out, authoritative_binding, cand, pkg)):
                         out["ai_comment_preview"] = "skip_like_ack_unavailable"
+                        out["ai_comment_trace"] = {"reason": "skip_like_ack_unavailable"}
                         try:
                             ack = open_like_ack({
                                 "liked_count": 1, "real_tap_sent": True, "fresh_like_verified": True,
@@ -63793,8 +63797,9 @@ def run_post_follow_post_likes_phase(
                                         return
                                     scope, future = ack
                                     deadline = time.monotonic() + min(0.002, budget_s - (time.perf_counter() - t_all))
-                                    reason, _ = select_committed_open_preview(future, scope, caption_xml, cand, pkg, deadline)
+                                    reason, trace = observe_committed_open_preview(future, scope, caption_xml, cand, pkg, deadline)
                                     out["ai_comment_preview"] = reason
+                                    out["ai_comment_trace"] = trace
                                 except Exception:
                                     out["ai_comment_preview"] = "skip_like_ack_unavailable"
                 log(

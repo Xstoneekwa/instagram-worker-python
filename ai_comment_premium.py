@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from unicodedata import normalize
 
 _LOOKUP_SLOT = threading.BoundedSemaphore(1)
+_TRACE_SLOT = threading.BoundedSemaphore(1)
 _FR = frozenset("le la les du des dans avec pour une notre nous cette sur est".split())
 _EN = frozenset("the this that with and for from our these your into are".split())
 
@@ -118,7 +119,7 @@ def words(text):
 def has_phrase(tokens, phrase):
     return any(tokens[i:i+len(phrase)]==phrase for i in range(len(tokens)))
 
-def select_preview(future, expected, caption, deadline):
+def select_preview(future, expected, caption, deadline, *, trace=None):
     """Qualified local phrase selector, bounded by the caller's monotonic deadline."""
     if not future or not future.done():
         return "skip_context_unavailable", None
@@ -129,7 +130,13 @@ def select_preview(future, expected, caption, deadline):
         return "skip_binding", None
     if any(not v or data.get(k)!=v for k,v in expected.items()) or not data.get("company") or not data.get("client") or type(data.get("revision")) is not int or data["revision"] < 1:
         return "skip_binding", None
-    if not caption or len(caption)>2200 or not time.monotonic()<deadline:
+    if not caption or len(caption)>2200:
+        if trace is not None:
+            trace["reason"] = "skip_context_unavailable"
+        return "skip_context_or_budget", None
+    if not time.monotonic()<deadline:
+        if trace is not None:
+            trace["reason"] = "skip_budget"
         return "skip_context_or_budget", None
     tokens = words(caption)
     vocabulary = set(tokens)
@@ -142,14 +149,21 @@ def select_preview(future, expected, caption, deadline):
         language="en"
     else:
         return "skip_language", None
+    if trace is not None:
+        trace["language"] = language
     entries,used = data.get("entries"),data.get("used")
     if not isinstance(entries,list) or len(entries)>128 or not isinstance(used,list) or len(used)>=7:
+        if trace is not None and isinstance(entries,list) and len(entries)<=128 and isinstance(used,list):
+            trace["reason"] = "skip_quota"
         return "skip_bank_or_quota", None
     hashtags = {normalize("NFKC", tag).casefold() for tag in re.findall(r"#([^\W_]+)", caption)}
     topics=set()
     selected=None
+    selected_index=None
+    matched_index=None
+    all_matched_used=True
     cache={}
-    for entry in entries:
+    for index, entry in enumerate(entries):
         if not time.monotonic()<deadline:
             return "skip_budget", None
         if not isinstance(entry,dict) or entry.get("language")!=language or not isinstance(entry.get("topic"),str) or not entry["topic"].strip():
@@ -165,14 +179,39 @@ def select_preview(future, expected, caption, deadline):
                 cache[anchor]=len(phrase)>=2 and (has_phrase(tokens,phrase) or "".join(phrase) in hashtags)
             if cache[anchor]:
                 topics.add(entry.get("topic"))
+                if trace is not None:
+                    if matched_index is None:
+                        matched_index = index
+                    if not entry.get("wording") or entry["wording"] not in used:
+                        all_matched_used = False
                 if selected is None and entry.get("wording") and entry["wording"] not in used:
                     selected=entry.get("text")
+                    if trace is not None and selected:
+                        selected_index = index
                 break
-    if len(topics)!=1 or not selected or not time.monotonic()<deadline:
+    if len(topics)!=1 or not selected:
+        if trace is not None:
+            if not entries:
+                trace["reason"] = "skip_empty_bank"
+            elif len(topics)>1:
+                trace["reason"] = "skip_ambiguous_topics"
+            elif not topics:
+                trace["reason"] = "skip_no_match"
+            elif matched_index is not None and all_matched_used:
+                trace.update(reason="skip_all_wordings_used", bank_revision=data["revision"],
+                             bank_index=matched_index, like_event=data["like_event_id"],
+                             client=data["client"], company=data["company"])
         return "skip_no_unambiguous_match", None
+    if not time.monotonic()<deadline:
+        if trace is not None:
+            trace["reason"] = "skip_budget"
+        return "skip_no_unambiguous_match", None
+    if trace is not None:
+        trace.update(bank_revision=data["revision"], bank_index=selected_index, like_event=data["like_event_id"],
+                     client=data["client"], company=data["company"])
     return "selected_preview",selected
 
-def select_verified_preview(future, scope, xml, handle, package, deadline, *, fresh_ack_id):
+def select_verified_preview(future, scope, xml, handle, package, deadline, *, fresh_ack_id, trace=None):
     if not valid_ack_id(fresh_ack_id):
         return "skip_like_ack_unavailable", None
     if not future or not future.done():
@@ -185,10 +224,10 @@ def select_verified_preview(future, scope, xml, handle, package, deadline, *, fr
     if time.monotonic() >= deadline:
         return "skip_budget", None
     caption = caption_from_verified_view(xml, handle, package)
-    return select_preview(future, scope, caption, deadline)
+    return select_preview(future, scope, caption, deadline, trace=trace)
 
 
-def select_committed_open_preview(receipt, scope, xml, handle, package, deadline):
+def select_committed_open_preview(receipt, scope, xml, handle, package, deadline, *, trace=None):
     """Consume a completed Backend response while the original post is still open."""
     if receipt is None or not receipt.done() or time.monotonic() >= deadline:
         return "skip_like_ack_unavailable", None
@@ -201,7 +240,50 @@ def select_committed_open_preview(receipt, scope, xml, handle, package, deadline
     snapshot = Future()
     snapshot.set_result(response.get("preview"))
     return select_verified_preview(snapshot, scope, xml, handle, package, deadline,
-                                   fresh_ack_id=response["event"])
+                                   fresh_ack_id=response["event"], trace=trace)
+
+
+def observe_committed_open_preview(receipt, scope, xml, handle, package, deadline):
+    trace = {}
+    started = time.monotonic_ns()
+    reason, _ = select_committed_open_preview(receipt, scope, xml, handle, package, deadline, trace=trace)
+    trace.setdefault("reason", reason)
+    trace["elapsed_ms"] = round((time.monotonic_ns() - started) / 1_000_000, 3)
+    return reason, trace
+
+
+def submit_selection_trace(binding, trace, worker, lease, *, stop_requested):
+    """One optional write in flight. No receipt, retry, or dependency for Follow."""
+    if not isinstance(trace, dict) or not trace or stop_requested() or not valid_ack_id(lease):
+        return False
+    params = {key: binding.get(field) for key, field in (
+        ("p_account", "account_id"), ("p_request", "request_id"), ("p_run", "run_id"),
+        ("p_action", "action_id"), ("p_ct", "source_target_id"),
+    )}
+    if not worker or not all(params.values()) or not _TRACE_SLOT.acquire(blocking=False):
+        return False
+    params.update(p_worker=worker, p_lease=lease, **{
+        "p_" + key: trace.get(key) for key in (
+            "reason", "language", "elapsed_ms", "like_event", "bank_revision", "bank_index", "client", "company",
+        )
+    })
+
+    def write():
+        try:
+            if not stop_requested():
+                from supabase_client import call_rpc_once
+                call_rpc_once("record_ai_comment_selection_v1", params, timeout_seconds=1.0)
+        except Exception:
+            pass
+        finally:
+            _TRACE_SLOT.release()
+
+    try:
+        threading.Thread(target=write, name="ai-comment-selection-write", daemon=True).start()
+    except RuntimeError:
+        _TRACE_SLOT.release()
+        return False
+    return True
 
 # The control-plane response never supplies a gesture. Worker startup uses the same
 # exact receipt contract to close a validated interruption.

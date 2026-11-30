@@ -24515,6 +24515,7 @@ def _run_followers_list_engine_session(
                     else:
                         _pf_follow_mutation_state = "not_started"
                 _ai_comment_kwargs = {}
+                _comment_lease = None
                 if (
                     os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1"
                     and _pf_expected_stage_binding and _pf_follow_ok
@@ -24558,6 +24559,9 @@ def _run_followers_list_engine_session(
                     ),
                     follow_mutation_state=_pf_follow_mutation_state,
                 )
+                _comment_trace = None
+                if _comment_lease and isinstance(_pf.get("likes"), dict):
+                    _comment_trace = _pf["likes"].pop("ai_comment_trace", None)
                 _critical_persist_t0 = time.perf_counter()
                 _critical_persist_ok = True
                 # Non-deferred flows have already crossed the canonical Follow
@@ -24849,6 +24853,15 @@ def _run_followers_list_engine_session(
                 )
                 if _follow60_stage_receipts and not bool(_pf.get("stage_persist_ok", True)):
                     _critical_persist_ok = False
+                if (_comment_trace and _critical_persist_ok and _follow_persist_ok
+                        and (_pf.get("final_ct_exact") is True or _pf.get("return_ok") is True)):
+                    try:
+                        from ai_comment_premium import submit_selection_trace
+
+                        submit_selection_trace(_pf_expected_stage_binding, _comment_trace, _comment_worker,
+                                               _comment_lease, stop_requested=device_action_latch.stop_requested)
+                    except Exception:
+                        pass
                 log(
                     "info" if _critical_persist_ok else "error",
                     "post_return_critical_persist_completed",
