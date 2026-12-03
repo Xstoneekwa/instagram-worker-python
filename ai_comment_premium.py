@@ -252,9 +252,36 @@ def observe_committed_open_preview(receipt, scope, xml, handle, package, deadlin
     return reason, trace
 
 
-def submit_selection_trace(binding, trace, worker, lease, *, stop_requested):
+def post_first_stage_proof(binding, lease):
+    """Bind the observed first cell to the canonical Like receipt."""
+    message = f"{lease}:{binding['account_id']}:{binding['run_id']}:{binding['action_id']}"
+    return {"ct": binding["source_target_id"], "lease": hashlib.sha256(message.encode("utf-8")).hexdigest()}
+
+
+def _post_first_selection_trace(params, caption, call_rpc, stop_requested):
+    if not caption:
+        return {"reason": "skip_context_unavailable"}
+    scope = {name: params["p_" + name] for name in ("account", "request", "run", "action", "ct")}
+    data = call_rpc("ai_comment_post_first_preview_v1", params, timeout_seconds=1.0)
+    if stop_requested():
+        return None
+    if data is None:
+        return {"reason": "skip_like_ack_unavailable"}
+    started = time.monotonic()
+    ready = Future()
+    ready.set_result(data)
+    trace = {}
+    reason, _ = select_preview(ready, scope, caption, started + 0.002, trace=trace)
+    trace.setdefault("reason", reason)
+    trace["elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
+    return trace
+
+
+def submit_selection_trace(binding, trace, worker, lease, *, stop_requested, post_first=None):
     """One optional write in flight. No receipt, retry, or dependency for Follow."""
-    if not isinstance(trace, dict) or not trace or stop_requested() or not valid_ack_id(lease):
+    if bool(trace) == bool(post_first) or stop_requested() or not valid_ack_id(lease):
+        return False
+    if not isinstance(trace or post_first, dict):
         return False
     params = {key: binding.get(field) for key, field in (
         ("p_account", "account_id"), ("p_request", "request_id"), ("p_run", "run_id"),
@@ -262,17 +289,26 @@ def submit_selection_trace(binding, trace, worker, lease, *, stop_requested):
     )}
     if not worker or not all(params.values()) or not _TRACE_SLOT.acquire(blocking=False):
         return False
-    params.update(p_worker=worker, p_lease=lease, **{
-        "p_" + key: trace.get(key) for key in (
-            "reason", "language", "elapsed_ms", "like_event", "bank_revision", "bank_index", "client", "company",
-        )
-    })
+    params.update(p_worker=worker, p_lease=lease)
 
     def write():
         try:
-            if not stop_requested():
-                from supabase_client import call_rpc_once
-                call_rpc_once("record_ai_comment_selection_v1", params, timeout_seconds=1.0)
+            if stop_requested():
+                return
+            from supabase_client import call_rpc_once
+
+            result = trace
+            if post_first:
+                result = (
+                    {"reason": post_first["reason"]} if "reason" in post_first
+                    else _post_first_selection_trace(params, post_first.get("caption"), call_rpc_once, stop_requested)
+                )
+            if result and not stop_requested():
+                call_rpc_once("record_ai_comment_selection_v1", {**params, **{
+                    "p_" + key: result.get(key) for key in (
+                        "reason", "language", "elapsed_ms", "like_event", "bank_revision", "bank_index", "client", "company",
+                    )
+                }}, timeout_seconds=1.0)
         except Exception:
             pass
         finally:

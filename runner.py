@@ -444,6 +444,7 @@ def _private_skip_fast_path_handle(
     source_account_context: str = "",
     return_func: Any | None = None,
     capture_exact_return: bool = False,
+    exact_open_proof: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Early no-tap private-account skip before heavier pre-follow guards."""
     t0 = time.perf_counter()
@@ -644,7 +645,11 @@ def _private_skip_fast_path_handle(
     exact_return_snapshot: dict[str, Any] = {}
     try:
         if capture_exact_return and return_func is None:
-            return_ok, return_how = ret(d, src, pkg, exact_return_snapshot=exact_return_snapshot)
+            return_ok, return_how = ret(
+                d, src, pkg, exact_return_snapshot=exact_return_snapshot,
+                private_candidate_open_proof=exact_open_proof,
+                private_candidate_username=cand,
+            )
         else:
             return_ok, return_how = ret(d, src, pkg)
     except Exception as exc:
@@ -12743,6 +12748,7 @@ def _follow60_ordering_v2_prepare_candidate(
         orchestrator.begin(plan)
 
     precompleted: dict[str, Any] | None = None
+    _post_first_comment: dict[str, str] = {}
     if "like_verified" in loaded.stages:
         precompleted = {
             "ok": True,
@@ -12802,6 +12808,8 @@ def _follow60_ordering_v2_prepare_candidate(
                 },
                 expected_stage_binding=stage_binding,
                 ordering_v2_post_first_context=dict(ordering_context),
+                **({"observe_post_first_comment": _post_first_comment.update}
+                   if os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1" else {}),
             )
             if (
                 out.get("post_opened") is True
@@ -12905,6 +12913,7 @@ def _follow60_ordering_v2_prepare_candidate(
     result.update(
         selected=True,
         precompleted_like_result=precompleted,
+        post_first_comment=_post_first_comment,
         pre_follow_context=context,
         ledger=store,
         plan=plan,
@@ -20577,7 +20586,10 @@ def _run_followers_list_engine_session(
                     source_ct=source_profile_username, candidate=pick,
                     normalize_handle=_norm_ig_handle, valid_handle=_is_plausible_public_ig_username,
                 )
-            if not open_follower_profile_from_list(d, pick, source_profile_username, pkg):
+            _exact_open_proof: dict[str, Any] = {}
+            if not open_follower_profile_from_list(
+                d, pick, source_profile_username, pkg, exact_open_proof=_exact_open_proof,
+            ):
                 _target_rejection_record(
                     target_scan_tracker,
                     reason="profile_load_failed",
@@ -20692,7 +20704,7 @@ def _run_followers_list_engine_session(
             if not pending_username and _resolved_prefollow:
                 pick["username"] = _resolved_prefollow
 
-            _ct_open_observed_username = ""
+            _ct_open_observed_username = str(_exact_open_proof.get("observed_username") or "")
             if pending_username:
                 try:
                     log(
@@ -21142,6 +21154,7 @@ def _run_followers_list_engine_session(
                         run_id=run_id,
                         source_account_context=str(account_id or ""),
                         capture_exact_return=bool(follow60_mainline_active or follow60_canary_active),
+                        exact_open_proof=_exact_open_proof,
                     )
                 except Exception as exc:
                     log(
@@ -24516,10 +24529,12 @@ def _run_followers_list_engine_session(
                         _pf_follow_mutation_state = "not_started"
                 _ai_comment_kwargs = {}
                 _comment_lease = None
+                _post_first_comment = _ordering_v2.pop("post_first_comment", None)
                 if (
                     os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1"
                     and _pf_expected_stage_binding and _pf_follow_ok
-                    and _follow_persist_ok is True and not _ordering_v2.get("selected")
+                    and ((_ordering_v2.get("selected") and _post_first_comment)
+                         or (not _ordering_v2.get("selected") and _follow_persist_ok is True))
                     and not (follow_out or {}).get("skipped_tap")
                     and (_follow_persistence_ctx or {}).get("action_id") == _pf_expected_stage_binding["action_id"]
                 ):
@@ -24530,7 +24545,14 @@ def _run_followers_list_engine_session(
                         _comment_lease = _device_lock_token_for_initial_gate(account_id, run_request_id, _comment_worker)
                     except PreDeviceGateRejected:
                         _comment_lease = None
-                    if _comment_lease:
+                    if _comment_lease and _ordering_v2.get("selected"):
+                        if "caption" in _post_first_comment:
+                            from ai_comment_premium import post_first_stage_proof
+
+                            _ordering_v2["precompleted_like_result"]["ai_comment_post_first_v1"] = (
+                                post_first_stage_proof(_pf_expected_stage_binding, _comment_lease)
+                            )
+                    elif _comment_lease:
                         _ai_comment_kwargs["open_like_ack"] = lambda facts: begin_open_like(
                             _pf_expected_stage_binding, source_profile_username, _comment_worker, _comment_lease, facts,
                         )
@@ -24853,15 +24875,18 @@ def _run_followers_list_engine_session(
                 )
                 if _follow60_stage_receipts and not bool(_pf.get("stage_persist_ok", True)):
                     _critical_persist_ok = False
-                if (_comment_trace and _critical_persist_ok and _follow_persist_ok
+                if (_comment_lease and (_comment_trace or _post_first_comment) and _critical_persist_ok and _follow_persist_ok
                         and (_pf.get("final_ct_exact") is True or _pf.get("return_ok") is True)):
                     try:
                         from ai_comment_premium import submit_selection_trace
 
                         submit_selection_trace(_pf_expected_stage_binding, _comment_trace, _comment_worker,
-                                               _comment_lease, stop_requested=device_action_latch.stop_requested)
+                                               _comment_lease, stop_requested=device_action_latch.stop_requested,
+                                               **({"post_first": _post_first_comment}
+                                                  if _ordering_v2.get("selected") else {}))
                     except Exception:
                         pass
+                _post_first_comment = None
                 log(
                     "info" if _critical_persist_ok else "error",
                     "post_return_critical_persist_completed",

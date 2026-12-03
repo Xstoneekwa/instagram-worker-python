@@ -45,6 +45,52 @@ def _obs(surface: nav.FollowersRecoverySurface) -> tuple[nav.FollowersRecoverySu
 
 
 class FollowersWrongDepthRecoveryTests(unittest.TestCase):
+    def test_private_return_reuses_only_fresh_bound_446_identity(self):
+        for version, age, matches, stop, found, back_count in (
+            (446, 2.0, True, False, True, 1),
+            (446, 2.0, True, False, False, 1),
+            (446, 3.01, True, False, True, 0),
+            (446, 2.0, False, False, True, 0),
+            (446, 2.0, True, True, True, 0),
+            (372, 2.0, True, False, True, 0),
+        ):
+            with self.subTest(version=version, age=age, matches=matches, stop=stop, found=found):
+                device = _Device()
+                proof = dict(observed_username="candidate", source_username="source.ct",
+                             package=PKG, activity=MAIN, scope="fixture", generations=1 if matches else 2,
+                             observed_at=100.0-age)
+                captured = {}
+
+                def fresh(*_args, exact_return_snapshot, **_kwargs):
+                    self.assertEqual(device.events, [("back", "back")])
+                    if found:
+                        exact_return_snapshot.update(detection={"is_followers_list": True}, observed_at=100.0)
+                        return exact_return_snapshot["detection"]
+                    return {}
+
+                with mock.patch.object(nav, "follow_446_session", return_value=version == 446), \
+                        mock.patch.object(nav, "_followers_surface_scope", return_value="fixture"), \
+                        mock.patch.object(nav, "_follow_446_activity_authority", return_value=True), \
+                        mock.patch.object(nav, "_followers_current_pkg_activity",
+                                          return_value={"current_package": PKG, "current_activity": MAIN}), \
+                        mock.patch.object(nav.followers_proof, "current_generations", return_value=1), \
+                        mock.patch.object(nav.time, "perf_counter", return_value=100.0), \
+                        mock.patch.object(nav.device_action_latch, "stop_requested", return_value=stop), \
+                        mock.patch.object(nav, "followers_invalidate_surface_for_navigation"), \
+                        mock.patch.object(nav, "followers_session_mark_list_committed_open"), \
+                        mock.patch.object(nav, "_return_ct_446_xml_snapshot", side_effect=fresh) as snapshot, \
+                        mock.patch.object(nav, "recover_followers_after_candidate_profile_open_not_confirmed",
+                                          return_value=(True, "followers_already_present", {"navigation_actions_used": 0})) as recover:
+                    ok, _ = nav.return_to_followers_list(
+                        device, "source.ct", PKG, private_candidate_open_proof=proof,
+                        private_candidate_username="candidate", exact_return_snapshot=captured,
+                    )
+                self.assertTrue(ok)
+                self.assertEqual(len(device.events), back_count)
+                self.assertEqual(snapshot.call_count, back_count)
+                self.assertEqual(recover.call_count, 0 if back_count and found else 1)
+                self.assertEqual(captured.get("observed_at"), 100.0 if back_count and found else None)
+
     def test_mythyl_false_positive_source_ct_reopens_without_back(self) -> None:
         device = _Device()
         source = "aleksborys"

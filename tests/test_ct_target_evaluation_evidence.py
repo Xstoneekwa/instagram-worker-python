@@ -45,6 +45,31 @@ def runner_capture_block(marker, outcome):
 
 
 class TargetEvaluationEvidenceTest(unittest.TestCase):
+    def test_resolved_row_passes_only_the_exact_open_observation_to_private_capture(self):
+        path = Path(__file__).resolve().parents[1] / "runner.py"
+        target = next(node for node in ast.parse(path.read_text()).body
+                      if isinstance(node, ast.FunctionDef) and node.name == "_run_followers_list_engine_session")
+        assignment = next(node for node in ast.walk(target)
+                          if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "_ct_open_observed_username")
+        fast_path = next(node for node in ast.walk(target) if isinstance(node, ast.If)
+                         and ast.unparse(node.test) == "bool(_private_fast_path.get('handled'))")
+        code = compile(ast.Module(body=[assignment, fast_path.body[0]], type_ignores=[]), str(path), "exec")
+        for observed, count in (("person", 1), ("another", 0), ("", 0)):
+            with self.subTest(observed=observed):
+                sent = []
+                scope = {
+                    "_exact_open_proof": {"observed_username": observed},
+                    "_ct_evaluation_capture": capture(lambda row: sent.append(row) or True),
+                    "follower_un": "@Person",
+                }
+                exec(code, scope)
+                exec(code, scope)
+                self.assertEqual(len(sent), count)
+                if sent:
+                    self.assertEqual(sent[0]["p_outcome"], "private")
+                    self.assertEqual((sent[0]["p_account_id"], sent[0]["p_target_id"], sent[0]["p_source_run_id"]),
+                                     (ACCOUNT, TARGET, RUN))
+
     def test_372_and_446_share_the_confirmed_profile_hooks(self):
         eligible = runner_capture_block("_ct_evaluation_capture is not None", "eligible")
         private = runner_capture_block("_ct_evaluation_capture is not None and _pre_follow_private_detected", "private")

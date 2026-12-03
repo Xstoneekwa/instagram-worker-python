@@ -49102,8 +49102,12 @@ def open_follower_profile_from_list(
     candidate: dict[str, Any],
     source_profile_username: str,
     pkg: str | None = None,
+    *,
+    exact_open_proof: dict[str, Any] | None = None,
 ) -> bool:
     pkg = pkg or getattr(config, "INSTAGRAM_PACKAGE", "") or ""
+    if exact_open_proof is not None:
+        exact_open_proof.clear()
     un = str(candidate.get("username") or "").strip()
     vcid = str(candidate.get("visual_candidate_id") or "").strip()
     is_visual = bool(vcid)
@@ -49256,6 +49260,17 @@ def open_follower_profile_from_list(
                 reason=str(identity_meta.get("reason") or "profile_identity_unconfirmed"),
             )
             return False
+        if exact_open_proof is not None and identity_meta.get("identity_method") == "exact_observed_username":
+            scope = _followers_surface_scope(d, source_profile_username=source_profile_username)
+            exact_open_proof.update(
+                observed_username=str(identity_meta["observed_username"]),
+                source_username=_normalize_handle(source_profile_username),
+                package=pkg,
+                activity=identity_meta["current_activity"],
+                scope=scope,
+                generations=followers_proof.current_generations(scope),
+                observed_at=time.perf_counter(),
+            )
         log(
             "info",
             "follower_profile_open_success",
@@ -50684,7 +50699,10 @@ def _post_follow_compact_foreign_profile_visual_followers_list_check(
     return False, "ct_check_failed_no_ct_marker_after_visual_ok", vf
 
 
-def _return_ct_446_xml_snapshot(d, *, package: str, source: str, candidate: str) -> dict[str, Any]:
+def _return_ct_446_xml_snapshot(
+    d, *, package: str, source: str, candidate: str,
+    exact_return_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Reuse one post-Back hierarchy only when its assigned CT surface is exact."""
     if not _normalize_handle(source) or _normalize_handle(source) == _normalize_handle(candidate):
         return {}
@@ -50698,6 +50716,7 @@ def _return_ct_446_xml_snapshot(d, *, package: str, source: str, candidate: str)
         d, package, activity, row_scope=scope,
     ) is not True:
         return {}
+    observed_at = time.perf_counter()
     hierarchy = followers_dump_fresh_hierarchy(d)
     if not hierarchy:
         return {}
@@ -50739,11 +50758,14 @@ def _return_ct_446_xml_snapshot(d, *, package: str, source: str, candidate: str)
             d, package, activity, row_scope=scope,
         ) is not True:
             return {}
-        return {
+        detection = {
             **detection,
             "candidate_rows_snapshot": rows,
             "visible_usernames_sample": [str(row.get("username") or "") for row in rows[:12]],
         }
+        if exact_return_snapshot is not None:
+            exact_return_snapshot.update(detection=detection, observed_at=observed_at)
+        return detection
 
 
 def post_follow_controlled_return_to_followers_list(
@@ -59061,6 +59083,7 @@ def run_post_follow_post_likes_phase(
     expected_stage_binding: dict[str, Any] | None = None,
     ordering_v2_post_first_context: dict[str, Any] | None = None,
     open_like_ack: Callable[[dict[str, Any]], Any] | None = None,
+    observe_post_first_comment: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, Any]:
     """
     Post-follow: like recent post(s) on the open candidate profile (V1: single post).
@@ -59499,6 +59522,7 @@ def run_post_follow_post_likes_phase(
     budget_s = max(3.0, min(budget_s, 30.0))
     comment_preview_enabled = bool(open_like_ack and authoritative_binding
                                    and follow_success_verified and not ordering_v2_post_first and not skipped_tap)
+    observe_post_first = bool(observe_post_first_comment and ordering_v2_post_first and authoritative_binding)
 
 
     target_count = _post_follow_post_likes_count_from_range(str(_cfg_snap["count_range"]))
@@ -63550,6 +63574,11 @@ def run_post_follow_post_likes_phase(
         if al_pre.get("already_liked"):
             if comment_preview_enabled and post_idx == 0:
                 out["ai_comment_trace"] = {"reason": "skip_already_liked"}
+            if observe_post_first and post_idx == 0 and post_identity_confirmed and not device_action_latch.stop_requested():
+                from ai_comment_premium import first_cell
+
+                if isinstance(open_out.get("post_open_intent"), dict) and first_cell(open_out, authoritative_binding, cand, pkg):
+                    observe_post_first_comment({"reason": "skip_already_liked"})
             out["like_action_state"] = "POST_ALREADY_LIKED_NO_ACTION"
             out["real_tap_sent"] = False
             out["fresh_like_verified"] = False
@@ -63721,7 +63750,8 @@ def run_post_follow_post_likes_phase(
                 post_tap_screenshot_path=like_out.get("post_tap_screenshot_path"),
                 pre_tap_like_button_bounds=like_out.get("like_button_bounds"),
                 like_button_state_before=like_out.get("like_button_state_before"),
-                **({"collect_comment_caption": True} if comment_preview_enabled and post_idx == 0 else {}),
+                **({"collect_comment_caption": True}
+                   if (comment_preview_enabled or observe_post_first) and post_idx == 0 else {}),
             )
             timings[f"verify_post_{post_idx}_ms"] = round(
                 (time.perf_counter() - t_ver) * 1000, 2
@@ -63771,6 +63801,21 @@ def run_post_follow_post_likes_phase(
             except Exception:
                 pass
             if liked_verified:
+                if observe_post_first and post_idx == 0 and not device_action_latch.stop_requested():
+                    from ai_comment_premium import caption_from_verified_view, first_cell
+
+                    if (target_count == 1 and post_identity_confirmed and like_out.get("real_tap_sent") is True
+                            and isinstance(open_out.get("post_open_intent"), dict)
+                            and first_cell(open_out, authoritative_binding, cand, pkg)):
+                        # The viewer was attributed before the tap and continuity
+                        # was verified after it. Reuse only those existing captures.
+                        xml = ver.pop("comment_verified_xml", "") or post_open_audit.get("snapshot_xml") or ""
+                        caption = caption_from_verified_view(xml, cand, pkg)
+                        observe_post_first_comment({"caption": caption} if caption else {
+                            "reason": "skip_context_unavailable",
+                        })
+                    else:
+                        observe_post_first_comment({"reason": "skip_first_post_unproven"})
                 if comment_preview_enabled and post_idx == 0:
                     from ai_comment_premium import first_cell, observe_committed_open_preview
 
@@ -65229,6 +65274,8 @@ def run_visual_candidate_post_follow_phase(
                     "fresh_like_verified": True,
                     "candidate_username": cand,
                     "action_id": vcid,
+                    **({"ai_comment_post_first_v1": ordering_v2_like["ai_comment_post_first_v1"]}
+                       if "ai_comment_post_first_v1" in ordering_v2_like else {}),
                 },
             )
         log(
@@ -66231,6 +66278,45 @@ def recover_followers_after_candidate_profile_open_not_confirmed(
     }
 
 
+def _try_private_candidate_return_446(
+    d: u2.Device, source: str, pkg: str, candidate: str,
+    proof: dict[str, Any], exact_return_snapshot: dict[str, Any],
+) -> bool:
+    scope = _followers_surface_scope(d, source_profile_username=source)
+    if (
+        not candidate
+        or _normalize_handle(candidate) != _normalize_handle(proof.get("observed_username") or "")
+        or _normalize_handle(candidate) == _normalize_handle(source)
+        or proof.get("source_username") != _normalize_handle(source)
+        or proof.get("package") != pkg
+        or proof.get("scope") != scope
+        or proof.get("generations") != followers_proof.current_generations(scope)
+        or not 0 <= time.perf_counter() - float(proof.get("observed_at") or 0) <= 3.0
+        or device_action_latch.stop_requested()
+    ):
+        return False
+    meta = _followers_current_pkg_activity(d)
+    activity = str(meta.get("current_activity") or "")
+    if (
+        meta.get("current_package") != pkg
+        or activity != proof.get("activity")
+        or _follow_446_activity_authority(d, pkg, activity, row_scope=scope) is not True
+        or proof["generations"] != followers_proof.current_generations(scope)
+        or not 0 <= time.perf_counter() - proof["observed_at"] <= 3.0
+        or device_action_latch.stop_requested()
+    ):
+        return False
+    followers_invalidate_surface_for_navigation(d, source, reason="private_skip_back_from_exact_profile")
+    d.press("back")
+    if not _return_ct_446_xml_snapshot(
+        d, package=pkg, source=source, candidate=candidate,
+        exact_return_snapshot=exact_return_snapshot,
+    ):
+        return False
+    followers_session_mark_list_committed_open(source, committed_source="private_skip_exact_ct_return")
+    return True
+
+
 def return_to_followers_list(
     d: u2.Device,
     source_profile_username: str,
@@ -66238,6 +66324,8 @@ def return_to_followers_list(
     *,
     max_retries: int | None = None,
     exact_return_snapshot: dict[str, Any] | None = None,
+    private_candidate_open_proof: dict[str, Any] | None = None,
+    private_candidate_username: str = "",
 ) -> tuple[bool, str]:
     """Depth-aware return to Followers, based only on fresh surface proof."""
     ui_continuity_v1.check("instagram_navigation.py::return_to_followers_list")
@@ -66246,6 +66334,12 @@ def return_to_followers_list(
         retries = int(getattr(config, "FOLLOWERS_LIST_RETURN_MAX_RETRIES", 2))
     if exact_return_snapshot is not None:
         exact_return_snapshot.clear()
+        if private_candidate_open_proof and follow_446_session(pkg):
+            if _try_private_candidate_return_446(
+                d, source_profile_username, pkg, private_candidate_username,
+                private_candidate_open_proof, exact_return_snapshot,
+            ):
+                return True, "back"
     ok, reason, detail = recover_followers_after_candidate_profile_open_not_confirmed(
         d,
         source_profile_username,
