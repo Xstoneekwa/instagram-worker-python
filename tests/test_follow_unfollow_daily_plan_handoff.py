@@ -41,6 +41,7 @@ class FollowUnfollowDailyPlanHandoffTests(unittest.TestCase):
         *,
         resume_checkpoint: dict | None = None,
         after_days: int = 3,
+        h3_device=None,
     ) -> tuple[int, dict]:
         captured: dict = {}
         real_prepare = prepare_authoritative_daily_plan
@@ -95,6 +96,27 @@ class FollowUnfollowDailyPlanHandoffTests(unittest.TestCase):
                 return_value=identity_failure,
             ),
         ):
+            if h3_device is not None:
+                import account_session_orchestrator as orchestration
+                import own_profile_navigation as nav
+                with (
+                    patch.object(orchestration, "_resolve_follow_to_unfollow_runtime_cap",return_value={"runtime_cap":120}),
+                    patch.object(orchestration, "press_home"), patch.object(orchestration, "app_start"),
+                    patch.object(orchestration, "verify_app_foreground",return_value=True),
+                    patch.object(nav, "verify_app_foreground",return_value=True),
+                    patch.object(nav, "detect_followers_list_screen", return_value={"is_followers_list":False}),
+                    patch.object(nav, "_followers_profile_tabs_visible", return_value=False),
+                    patch.object(nav, "_header_has_follow_others_cta", return_value=False),
+                    patch.object(nav, "verify_profile", return_value=False),
+                    patch.object(orchestration.config, "INSTAGRAM_PACKAGE","com.instagram.android"),
+                    patch.object(nav.time, "sleep"),
+                ):
+                    verdict = orchestration._run_follow_to_unfollow_real(h3_device, account_id=ACCOUNT_ID,
+                        account_username="expected", run_id="follow-handoff-run", follow_total_ms=100,
+                        follow_exit_code=0, diagnostic={"has_pending_unfollow":True,"unfollow_enabled":True,
+                        "unfollow_mode":"unfollow","pending_unfollow_count":2,"handoff_would_run":True},
+                        business_session_id="business-session-one", quota_remaining_hint=120)
+                return verdict,captured
             exit_code = unfollow.run_unfollow_session(
                 object(),
                 account_id=ACCOUNT_ID,
@@ -108,6 +130,21 @@ class FollowUnfollowDailyPlanHandoffTests(unittest.TestCase):
                 quota_remaining_hint=120,
             )
         return exit_code, captured
+
+    def test_real_h3_surface_continues_into_existing_unfollow_plan(self):
+        from tests.test_own_profile_navigation import H3BottomTabTests, OwnProfileBoundedObservationTests
+        fixture = H3BottomTabTests()
+        for intermediate in ([], [OwnProfileBoundedObservationTests.LOADING]):
+            device = fixture.device("<hierarchy>"+fixture.bar+"</hierarchy>", *intermediate, fixture.ready, fixture.ready)
+            verdict, captured = self._run_until_identity_guard(h3_device=device)
+            self.assertTrue(verdict["surface_prep_ok"], verdict.get("skip_reason"))
+            self.assertIn("result",captured)
+            self.assertEqual(device.click.call_count,1)
+        device = fixture.device("<hierarchy>"+fixture.content+"</hierarchy>")
+        verdict, captured = self._run_until_identity_guard(h3_device=device)
+        self.assertFalse(verdict["surface_prep_ok"])
+        self.assertNotIn("result",captured)
+        device.click.assert_not_called()
 
     def test_normal_handoff_creates_daily_plan_v1_with_canonical_session_cap(self) -> None:
         exit_code, captured = self._run_until_identity_guard()

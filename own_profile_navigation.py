@@ -385,11 +385,73 @@ def _own_profile_xml_package_proved(hierarchy: str, package: str) -> bool:
     return package in packages and packages <= {package, "com.android.systemui"}
 
 
+def _tap_handoff_profile_tab(d: u2.Device, package: str, expected: str) -> bool:
+    """Select the clone's actual tab in the same fresh hierarchy used for admission."""
+    import device_action_latch
+    from uiautomator2.xpath import PageSource
+    from instagram_post_verification_completion import (
+        classify_navigation_education_prompt, dismiss_navigation_education_prompt_once,
+    )
+
+    if not expected or not re.fullmatch(r"com\.instagram\.[a-zA-Z0-9_.]+", package):
+        return False
+    tab_ids = tuple(name for name in _PROFILE_TAB_RID_SUFFIXES if name != "profile_avatar")
+    bar_ids = ("tab_bar", "main_tab_bar", "bottom_navigation", "bottom_nav")
+    def ids(names):
+        return " or ".join(f"@resource-id='{package}:id/{name}'" for name in names)
+
+    package_predicate = f"@package='{package}'"
+    tab = f"//*[{package_predicate} and ({ids(tab_ids)})]"
+    bar = f"//*[{package_predicate} and ({ids(bar_ids)})]"
+    label = " or ".join(f"@{attr}='{value}'" for attr in ("content-desc", "text")
+                        for value in ("Profile", "Profil"))
+    scoped = f"{bar}//*[{package_predicate} and ({label} or {ids(('profile_avatar',))})]"
+    for attempt in range(2):
+        epoch = ui_continuity_v1.observe("h3_profile_tab:source")
+        xml = _dump_fresh_hierarchy(d)
+        if not _own_profile_xml_package_proved(xml, package) or not verify_app_foreground(d, package):
+            return False
+        verdict, evidence = classify_own_profile_destination(xml, expected_username=expected)
+        if verdict in {OwnProfileNavigationOutcome.RESTRICTION_SCREEN, OwnProfileNavigationOutcome.LOGIN_CHALLENGE,
+                       OwnProfileNavigationOutcome.WHAT_HAPPENED_SCREEN} or _own_profile_operator_reason(xml, package):
+            return False
+        if (evidence.get("own_profile_control_present") or evidence.get("profile_tab_selected")) and (
+                evidence.get("action_bar_title") and _normalize_handle(evidence["action_bar_title"]) != _normalize_handle(expected)):
+            return False
+        education = classify_navigation_education_prompt(xml, expected_package_name=package)
+        if education["state"] != "absent":
+            if attempt or education["state"] != "proved":
+                return False
+            ui_continuity_v1.require_epoch(epoch, "h3_profile_tab:known_recovery")
+            device_action_latch.assert_device_action_allowed("h3_profile_tab:known_recovery")
+            if not dismiss_navigation_education_prompt_once(d, hierarchy_xml=xml, expected_package_name=package).dismissed:
+                return False
+            continue
+        if not hierarchy_proves_expected_instagram_foreground(xml, package) and verdict not in {
+            OwnProfileNavigationOutcome.HOME_FEED, OwnProfileNavigationOutcome.PROFILE_OPENED,
+        }:
+            return False
+        source = PageSource(xml)
+        matches = d.xpath(tab).all(source=source) or d.xpath(scoped).all(source=source)
+        if len(matches) != 1:
+            return False
+        node = matches[0]
+        x1, y1, x2, y2 = node.bounds
+        if x1 < 0 or y1 < 0 or x2 <= x1 or y2 <= y1 or node.attrib.get("enabled") == "false":
+            return False
+        ui_continuity_v1.require_epoch(epoch, "h3_profile_tab:dispatch")
+        device_action_latch.assert_device_action_allowed("h3_profile_tab:dispatch")
+        node.click()
+        return True
+    return False
+
+
 def navigate_to_own_profile_from_bottom_nav(
     d: u2.Device,
     *,
     expected_package_name: str | None = None,
     expected_username: str = "",
+    strict_handoff: bool = False,
     on_first_refusal: Callable[[OwnProfileNavigationResult], bool | None] | None = None,
 ) -> OwnProfileNavigationResult:
     """Click own profile and return a bounded, fresh destination verdict."""
@@ -434,57 +496,61 @@ def navigate_to_own_profile_from_bottom_nav(
 
     clicked = False
     click_name = ""
-    for suffix in _PROFILE_TAB_RID_SUFFIXES:
-        try:
-            sel = d(resourceIdMatches=f".*:id/{suffix}")
-            if sel.wait(timeout=0.08):
-                sel.click()
-                clicked = True
-                click_name = f"rid_matches_{suffix}"
-                break
-        except Exception:
-            continue
-
-    if not clicked:
-        for ipkg in _instagram_package_candidates(d, pkg):
-            for suffix in _PROFILE_TAB_RID_SUFFIXES:
-                rid = f"{ipkg}:id/{suffix}"
-                try:
-                    s = d(resourceId=rid)
-                    if s.wait(timeout=0.06):
-                        s.click()
-                        clicked = True
-                        click_name = rid
-                        break
-                except Exception:
-                    continue
-            if clicked:
-                break
-
-    if not clicked:
-        for name, factory in (
-            ("desc_profile_en", lambda: d(descriptionContains="Profile")),
-            ("desc_profile_fr", lambda: d(descriptionContains="Profil")),
-            ("text_profile", lambda: d(text="Profile")),
-        ):
+    if strict_handoff:
+        clicked = _tap_handoff_profile_tab(d, pkg, expected_username)
+        click_name = "h3_package_bound_profile_tab" if clicked else ""
+    else:
+        for suffix in _PROFILE_TAB_RID_SUFFIXES:
             try:
-                o = factory()
-                if o.wait(timeout=0.08):
-                    o.click()
+                sel = d(resourceIdMatches=f".*:id/{suffix}")
+                if sel.wait(timeout=0.08):
+                    sel.click()
                     clicked = True
-                    click_name = name
+                    click_name = f"rid_matches_{suffix}"
                     break
             except Exception:
                 continue
 
-    if not clicked:
-        try:
-            w, h = d.window_size()
-            d.click(int(w * 0.92), int(h * 0.94))
-            click_name = "percent_fallback_bottom_right"
-            clicked = True
-        except Exception:
-            pass
+        if not clicked:
+            for ipkg in _instagram_package_candidates(d, pkg):
+                for suffix in _PROFILE_TAB_RID_SUFFIXES:
+                    rid = f"{ipkg}:id/{suffix}"
+                    try:
+                        s = d(resourceId=rid)
+                        if s.wait(timeout=0.06):
+                            s.click()
+                            clicked = True
+                            click_name = rid
+                            break
+                    except Exception:
+                        continue
+                if clicked:
+                    break
+
+        if not clicked:
+            for name, factory in (
+                ("desc_profile_en", lambda: d(descriptionContains="Profile")),
+                ("desc_profile_fr", lambda: d(descriptionContains="Profil")),
+                ("text_profile", lambda: d(text="Profile")),
+            ):
+                try:
+                    o = factory()
+                    if o.wait(timeout=0.08):
+                        o.click()
+                        clicked = True
+                        click_name = name
+                        break
+                except Exception:
+                    continue
+
+        if not clicked:
+            try:
+                w, h = d.window_size()
+                d.click(int(w * 0.92), int(h * 0.94))
+                click_name = "percent_fallback_bottom_right"
+                clicked = True
+            except Exception:
+                pass
 
     if not clicked:
         log("info", "welcome_baseline_own_profile_open_failed", reason="profile_tab_not_found")
@@ -585,13 +651,20 @@ def navigate_to_own_profile_from_bottom_nav(
         "reobservation_used": result.reobservation_used,
         "observation_generation": result.observation_generation,
     }
+    if strict_handoff and result.ok:
+        ui_continuity_v1.require_epoch(result.ui_epoch, "h3_profile_tab:destination")
+        if (not _own_profile_xml_package_proved(result.hierarchy_xml, pkg)
+                or not verify_app_foreground(d, pkg)
+                or not expected_username
+                or _normalize_handle(evidence.get("action_bar_title", "")) != _normalize_handle(expected_username)):
+            evidence["failure_reason"] = "h3_own_profile_identity_unproved"
     result = replace(result, evidence=evidence)
 
     if not result.ok:
         log(
             "info",
             "welcome_baseline_own_profile_open_failed",
-            reason=first.evidence.get("failure_reason") or "destination_not_proved",
+            reason=result.evidence.get("failure_reason") or first.evidence.get("failure_reason") or "destination_not_proved",
             selector=click_name,
             destination_outcome=result.outcome.value,
             loading_retry_used=result.loading_retry_used,
@@ -614,12 +687,14 @@ def open_own_profile_from_bottom_nav(
     *,
     expected_package_name: str | None = None,
     expected_username: str = "",
+    strict_handoff: bool = False,
 ) -> bool:
     """Compatibility wrapper that is true only after own-profile destination proof."""
     return navigate_to_own_profile_from_bottom_nav(
         d,
         expected_package_name=expected_package_name,
         expected_username=expected_username,
+        strict_handoff=strict_handoff,
     ).ok
 
 

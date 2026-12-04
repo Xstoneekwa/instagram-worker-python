@@ -120,6 +120,13 @@ def validate_business_session_binding(
     return dict(raw), ""
 
 
+def mainline_control_id(binding: Mapping[str, Any]) -> str:
+    """Use the immutable business run identity recorded by the Mainline stage ledger."""
+    if binding.get("binding_kind") != MAINLINE_BINDING_KIND or not binding.get("run_id"):
+        raise ValueError("mainline_control_identity_missing")
+    return str(binding["run_id"])
+
+
 def build_candidate_stage_binding(
     binding: BusinessSessionBindingV1 | Mapping[str, Any],
     *,
@@ -131,6 +138,7 @@ def build_candidate_stage_binding(
     raw = binding.to_dict() if isinstance(binding, BusinessSessionBindingV1) else dict(binding)
     return {
         **raw,
+        "control_id": mainline_control_id(raw),
         "action_id": str(action_id or "").strip(),
         "candidate_username": str(candidate_username or "").strip(),
         "source_target_id": str(source_target_id or "").strip(),

@@ -3794,6 +3794,7 @@ def _prepare_follow_to_unfollow_probe_surface(
     account_id: str,
     account_username: str,
     run_id: str | None,
+    strict_handoff: bool = False,
 ) -> dict[str, Any]:
     """
     Follow -> Unfollow handoff surface prep shared by H2 probe and H3 real.
@@ -3869,7 +3870,8 @@ def _prepare_follow_to_unfollow_probe_surface(
         if not verify_app_foreground(d, pkg):
             return _finish(False, "instagram_not_foreground_after_app_start")
 
-        if not open_own_profile_from_bottom_nav(d, expected_username=uname):
+        handoff_context = {"expected_package_name": pkg, "strict_handoff": True} if strict_handoff else {}
+        if not open_own_profile_from_bottom_nav(d, expected_username=uname, **handoff_context):
             return _finish(False, "own_profile_open_failed")
 
         verified, meta = verify_own_profile(d, uname)
@@ -4618,6 +4620,7 @@ def _run_follow_to_unfollow_real(
             account_id=aid,
             account_username=uname,
             run_id=run_id,
+            strict_handoff=True,
         )
         if not bool(surface_prep.get("surface_prep_ok")):
             surface_skip_reason = (

@@ -24444,7 +24444,6 @@ def _run_followers_list_engine_session(
                             candidate_username=str(follower_un or ""),
                             source_target_id=_pf_source_target_id,
                         )
-                        _pf_expected_stage_binding["control_id"] = str(run_id or "")
                     else:
                         _pf_expected_stage_binding = {
                             "binding_kind": str(

@@ -231,7 +231,7 @@ def build_mainline_ordering_v2_binding(
     authoritative run/account/request/attempt/SHA identity.
     """
 
-    from follow60_business_session_binding_v1 import validate_business_session_binding
+    from follow60_business_session_binding_v1 import mainline_control_id, validate_business_session_binding
 
     validated, reason = validate_business_session_binding(
         business_binding,
@@ -250,7 +250,7 @@ def build_mainline_ordering_v2_binding(
         return None, "v2_mainline_business_binding_nonce_missing"
     return BehavioralCanaryBindingV1(
         schema=MAINLINE_SCHEMA,
-        control_id=f"mainline:{_text(run_id)}",
+        control_id=mainline_control_id(validated),
         account_id=_text(account_id),
         run_id=_text(run_id),
         request_id=_text(request_id),

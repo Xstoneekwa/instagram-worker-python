@@ -329,5 +329,71 @@ class OwnProfileBoundedObservationTests(unittest.TestCase):
         self.assertEqual(device.dumps, 2)
 
 
+class H3BottomTabTests(unittest.TestCase):
+    package = "com.instagram.android"
+    content = '<node package="com.instagram.android" content-desc="Profile" bounds="[10,100][60,150]"/>'
+    bar = ('<node package="com.instagram.android" resource-id="com.instagram.android:id/tab_bar">'
+           '<node package="com.instagram.android" content-desc="Profile" bounds="[400,900][500,1000]"/></node>')
+    ready = OwnProfileBoundedObservationTests.READY
+
+    def device(self, *xmls):
+        from uiautomator2.xpath import XPathEntry
+        device = OwnProfileBoundedObservationTests.Device(xmls)
+        device.wait_timeout = 0
+        device.xpath = XPathEntry(device)
+        return device
+
+    def navigate(self, device):
+        with patch.object(nav, "verify_app_foreground", return_value=True), patch.object(nav.time, "sleep"):
+            return nav.open_own_profile_from_bottom_nav(
+                device, expected_package_name=self.package, expected_username="expected", strict_handoff=True)
+
+    def test_only_tab_descendant_can_receive_the_tap(self):
+        device = self.device("<hierarchy>"+self.content+self.bar+"</hierarchy>", self.ready)
+        self.assertTrue(self.navigate(device))
+        device.click.assert_called_once_with(450,950)
+
+    def test_ambiguous_unscoped_and_foreign_tabs_are_refused(self):
+        for body in (self.content, self.bar+self.bar, self.bar.replace(self.package,"other.package")):
+            with self.subTest(body=body):
+                device = self.device("<hierarchy>"+body+"</hierarchy>")
+                self.assertFalse(self.navigate(device))
+                device.click.assert_not_called()
+
+    def test_wrong_destination_cannot_be_admitted(self):
+        device = self.device("<hierarchy>"+self.bar+"</hierarchy>",self.ready.replace("expected","different"))
+        self.assertFalse(self.navigate(device))
+        self.assertEqual(device.click.call_count,1)
+
+    def test_existing_reobservation_after_tab_without_a_second_tap(self):
+        device = self.device("<hierarchy>"+self.bar+"</hierarchy>",OwnProfileBoundedObservationTests.LOADING,self.ready)
+        self.assertTrue(self.navigate(device))
+        self.assertEqual(device.click.call_count,1)
+
+    def test_lost_continuity_and_stop_prevent_the_profile_tap(self):
+        import device_action_latch
+        for target, error in ((nav.ui_continuity_v1, "require_epoch"),
+                              (device_action_latch, "assert_device_action_allowed")):
+            device = self.device("<hierarchy>"+self.bar+"</hierarchy>")
+            with self.subTest(guard=error), patch.object(target, error, side_effect=RuntimeError("guard closed")):
+                with self.assertRaisesRegex(RuntimeError,"guard closed"):
+                    self.navigate(device)
+            device.click.assert_not_called()
+
+    def test_education_recovery_budget_and_exact_profile_tab(self):
+        from tests.test_instagram_post_verification_completion import navigation_education_xml, NavigationEducationDevice
+        from uiautomator2.xpath import XPathEntry
+        edu = navigation_education_xml(package=self.package)
+        for second, expected in ((edu, False), ("<hierarchy>"+self.bar+"</hierarchy>", True)):
+            device = NavigationEducationDevice([edu, second, self.ready], package=self.package)
+            device.wait_timeout = 0
+            device.xpath = XPathEntry(device)
+            device.click = MagicMock()
+            with self.subTest(repeats=second==edu):
+                self.assertEqual(self.navigate(device), expected)
+                self.assertEqual(device.education_target.click_calls, 1)
+                self.assertEqual(device.click.call_count, int(expected))
+
+
 if __name__ == "__main__":
     unittest.main()
