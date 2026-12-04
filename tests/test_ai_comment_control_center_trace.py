@@ -21,39 +21,79 @@ def committed(snapshot):
     return receipt
 
 
+def native_envelope(binding, package=PACKAGE):
+    # Only non-device evidence. The integrated field replay also exercises the native dispatcher.
+    keys = premium._INTENT_FIELDS
+    scope = {k: binding[k] for k in keys}
+    handle = binding["candidate_username"]
+    bounds = dict(left=1, right=41, top=1, bottom=41)
+    intent = dict(scope, version="PostOpenIntentV2", candidate_username=handle, package=package,
+                  target_id=binding["source_target_id"], source_branch="SAFE", absolute_row=1, absolute_column=1,
+                  bounds=bounds, ttl_ms=1250., one_shot_nonce="test-nonce", fingerprint="test-cell", invalidated=False)
+    tap = dict(intent_version=intent["version"], intent_source="SAFE", intent_nonce=intent["one_shot_nonce"],
+               stage_binding=dict(scope,target_id=intent["target_id"]), target_id=intent["target_id"],
+               candidate_username=handle,package=package,post_bounds=bounds,cell_proof_age_at_tap_ms=5.,
+               cell_proof_ttl_ms=1250.,same_stage_no_navigation_before_tap=True,cell_proof_valid_at_tap=True,
+               navigation_generation_before="generation", navigation_generation_at_tap="generation",
+               scroll_generation_before="generation",scroll_generation_at_tap="generation",invalidated=False)
+    viewer = dict(binding,version="PostOpenContextV1",viewer_type="Posts",v5_positive=True,post_identity_confirmed=True,
+                  story_or_highlight_detected=False,navigation_generation="generation",package=package,
+                  activity="viewer",source_cell_fingerprint="cell",stage_nonce="nonce",proof_hash="hash",ai_comment_intent_nonce="test-nonce")
+    verified = dict(scope,candidate_username=handle,version="PostTapLikeVerifyV1",tap_ack=True,v5_positive=True,
+                    story_or_highlight_detected=False,package=package,activity="viewer",ai_comment_view_proof="hash")
+    return dict(ok=True,post_detected=True,comment_cell_indices=(1,1),post_open_intent=intent,
+                post_open_stage_provenance=tap,post_open_context_v1=viewer),verified
+
+
 class TraceTest(unittest.TestCase):
-    def test_post_first_capture_requires_exact_v2_first_cell_and_fresh_identity(self):
-        source = Path(__file__).parents[1] / "instagram_navigation.py"
-        phase = next(node for node in ast.parse(source.read_text()).body
-                     if isinstance(node, ast.FunctionDef) and node.name == "run_post_follow_post_likes_phase")
-        # The first V2 occurrence handles already-liked SKIP. This block runs
-        # only under the real visual Like verification branch.
-        observations = [node for node in ast.walk(phase) if isinstance(node, ast.If)
-                        and ast.unparse(node.test).startswith("observe_post_first and post_idx == 0")]
-        observation = next(node for node in observations if "caption_from_verified_view" in ast.unparse(node))
-        code = compile(ast.Module(body=[observation], type_ignores=[]), str(source), "exec")
-        binding = BINDING | {"attempt_id": 1, "business_session_id": "session"}
-        intent = {**binding, "version": "PostOpenIntentV2", "target_id": binding["source_target_id"],
-                  "candidate_username": "cand", "package": PACKAGE, "absolute_row": 0, "absolute_column": 0}
-        for version in (372, 446):
-            for column, identity, expected in (
-                (0, True, {"caption": "Le sol du jardin #paillage_organique"}),
-                (1, True, {"reason": "skip_first_post_unproven"}),
-                (0, False, {"reason": "skip_first_post_unproven"}),
-            ):
-                with self.subTest(version=version, column=column, identity=identity):
-                    events = []
-                    exec(code, dict(
-                        observe_post_first=True, post_idx=0, target_count=1,
-                        post_identity_confirmed=identity, like_out={"real_tap_sent": True},
-                        open_out={"ok": True, "post_detected": True, "comment_cell_indices": (0, column),
-                                  "post_open_intent": {**intent, "absolute_column": column}},
-                        authoritative_binding=binding, cand="cand", pkg=PACKAGE,
-                        ver={}, post_open_audit={"snapshot_xml": fixture(version=version)},
-                        observe_post_first_comment=events.append,
-                        device_action_latch=SimpleNamespace(stop_requested=lambda: False),
-                    ))
-                    self.assertEqual(events, [expected])
+    def test_post_first_native_envelope_and_witnesses(self):
+        binding = dict(BINDING,candidate_username="cand",attempt_id=1,business_session_id="session",
+                       worker_sha="a"*40,control_id="r")
+        for path, key, value in (
+            (None,None,None), ("post_open_intent","absolute_column",0), ("post_open_intent","absolute_row",2),
+            (None,"comment_cell_indices",(0,0)), ("post_open_intent","source_branch","GOLDEN"),
+            ("post_open_stage_provenance","intent_nonce","other"), ("post_open_stage_provenance","invalidated",True),
+            ("post_open_stage_provenance","cell_proof_age_at_tap_ms",1251),
+            ("post_open_stage_provenance","navigation_generation_at_tap","other"),
+            ("post_open_context_v1","candidate_username","other"), ("verified","tap_ack",False),
+            ("verified","ai_comment_view_proof","different_post"), ("post_open_context_v1","ai_comment_intent_nonce","other"),
+        ):
+            with self.subTest(path=path,key=key):
+                opened,verified = native_envelope(binding)
+                if key:
+                    (verified if path=="verified" else opened[path] if path else opened)[key] = value
+                got = premium.post_first_observation(opened,binding,"cand",PACKAGE,verified_view=True,
+                                                     xml=fixture(),tap_context=verified)
+                if key:
+                    self.assertEqual(got["reason"],"skip_first_post_unproven")
+                    self.assertFalse(got["post"])
+                else:
+                    self.assertEqual(got["caption"],"Le sol du jardin #paillage_organique")
+                    self.assertEqual(len(got["post"]),64)
+                    self.assertEqual(premium.post_first_observation(opened,binding,"cand",PACKAGE,
+                                     verified_view=True,already=True)["reason"],"skip_already_liked")
+
+    def test_post_first_work_refuses_crossed_identity_and_post(self):
+        from follow_persistence_intent import MUTATION_INTENT_SCHEMA
+        from follow_persistence_rpc import deterministic_action_id
+        binding = dict(BINDING,candidate_username="cand",attempt_id=1,business_session_id="session",
+                       worker_sha="a"*40,control_id="r")
+        action = deterministic_action_id("a","r","cand")
+        follow = dict(binding,action_type="follow",action_id=action,idempotency_key=action,
+                      receipt_schema=MUTATION_INTENT_SCHEMA,attempt_id="1")
+        opened,verified = native_envelope(binding)
+        seen = premium.post_first_observation(opened,binding,"cand",PACKAGE,verified_view=True,
+                                              xml=fixture(),tap_context=verified)
+        like = dict(fresh_like_verified=True,real_tap_sent=True,liked_count=1,
+                    like_action_state="LIKE_ACTION_PERFORMED_NOW",ai_comment_observed_post=seen["post"])
+        self.assertEqual(premium.post_first_work(binding,follow,seen,like)["action_id"],action)
+        for key in ("action_id","idempotency_key","action_type","account_id","request_id","run_id",
+                    "attempt_id","business_session_id","candidate_username","source_target_id","worker_sha","receipt_schema"):
+            self.assertIsNone(premium.post_first_work(binding,dict(follow,**{key:"foreign"}),seen,like),key)
+        for key in ("fresh_like_verified","real_tap_sent","liked_count","like_action_state","ai_comment_observed_post"):
+            self.assertIsNone(premium.post_first_work(binding,follow,seen,dict(like,**{key:None})),key)
+        for key in binding:
+            self.assertIsNone(premium.post_first_work(dict(binding,**{key:"other"}),follow,seen,like),key)
 
     def test_post_first_background_preview_reuses_selector_and_never_sends_caption(self):
         caption = "Le sol du jardin #paillage_organique"
@@ -209,7 +249,7 @@ class TraceTest(unittest.TestCase):
                         _post_first_comment={"reason": "skip_context_unavailable"} if post_first else None,
                         _ordering_v2={"selected": post_first}, _critical_persist_ok=critical,
                         _follow_persist_ok=follow, _pf={"return_ok": returned},
-                        _pf_expected_stage_binding=BINDING, _comment_worker="worker", _comment_lease=ACK,
+                        _comment_work=BINDING, _comment_worker="worker", _comment_lease=ACK,
                         device_action_latch=SimpleNamespace(stop_requested=lambda: False),
                     ))
                     self.assertEqual(submit.call_count, int(critical and follow and returned))

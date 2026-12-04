@@ -252,10 +252,112 @@ def observe_committed_open_preview(receipt, scope, xml, handle, package, deadlin
     return reason, trace
 
 
-def post_first_stage_proof(binding, lease):
-    """Bind the observed first cell to the canonical Like receipt."""
-    message = f"{lease}:{binding['account_id']}:{binding['run_id']}:{binding['action_id']}"
-    return {"ct": binding["source_target_id"], "lease": hashlib.sha256(message.encode("utf-8")).hexdigest()}
+_INTENT_FIELDS = ("account_id", "request_id", "run_id", "action_id", "business_session_id",
+                  "attempt_id", "control_id", "worker_sha")
+_STAGE_FIELDS = (*_INTENT_FIELDS, "source_target_id", "candidate_username")
+
+
+def post_first_observation(opened, binding, handle, package, *, verified_view, already=False, xml="", tap_context=None):
+    """Observe the already opened SAFE cell. Its producer uses one-based absolute indices."""
+    scope = {k: binding.get(k) for k in _STAGE_FIELDS}
+    if not all(scope.values()) or scope["candidate_username"] != handle:
+        return None
+    intent = opened.get("post_open_intent") or {}
+    tap = opened.get("post_open_stage_provenance") or {}
+    if not isinstance(tap, dict) or not isinstance(intent, dict):
+        return None
+    tap_scope = tap.get("stage_binding") or {}
+    indices = opened.get("comment_cell_indices")
+    viewer = opened.get("post_open_context_v1") or {}
+    verified_tap = tap_context or {}
+    age, ttl = tap.get("cell_proof_age_at_tap_ms"), tap.get("cell_proof_ttl_ms")
+    if not all(isinstance(value, dict) for value in (viewer, verified_tap, intent, tap, tap_scope)):
+        return None
+    native_cell = (
+        opened.get("ok") is True and opened.get("post_detected") is True and verified_view
+        and intent.get("version") == tap.get("intent_version") == "PostOpenIntentV2"
+        and intent.get("source_branch") == tap.get("intent_source") == "SAFE"
+        and isinstance(indices, tuple) and len(indices) == 2
+        and all(type(n) is int and n == 1 for n in (*indices, intent.get("absolute_row"), intent.get("absolute_column")))
+        and all(intent.get(k) == tap_scope.get(k) == scope[k] for k in _INTENT_FIELDS)
+        and viewer.get("version") == "PostOpenContextV1" and viewer.get("viewer_type") == "Posts"
+        and viewer.get("post_identity_confirmed") is True and viewer.get("v5_positive") is True
+        and viewer.get("story_or_highlight_detected") is False
+        and all(viewer.get(k) == scope[k] for k in _STAGE_FIELDS)
+        and viewer.get("navigation_generation") == tap.get("navigation_generation_at_tap")
+        and viewer.get("package") == package and viewer.get("source_cell_fingerprint")
+        and viewer.get("stage_nonce") and isinstance(viewer.get("proof_hash"),str) and viewer["proof_hash"]
+        and (already or (verified_tap.get("version") == "PostTapLikeVerifyV1"
+                         and verified_tap.get("tap_ack") is True and verified_tap.get("v5_positive") is True
+                         and verified_tap.get("ai_comment_view_proof") == viewer["proof_hash"]
+                         and verified_tap.get("story_or_highlight_detected") is False
+                         and all(verified_tap.get(k) == scope[k] for k in (*_INTENT_FIELDS, "candidate_username"))
+                         and verified_tap.get("package") == package and verified_tap.get("activity") == viewer.get("activity")))
+        and intent.get("candidate_username") == tap.get("candidate_username") == handle
+        and intent.get("target_id") == tap.get("target_id") == tap_scope.get("target_id") == scope["source_target_id"]
+        and intent.get("package") == tap.get("package") == package
+        and intent.get("bounds") and intent["bounds"] == tap.get("post_bounds")
+        and isinstance(intent.get("one_shot_nonce"),str) and intent["one_shot_nonce"] and intent["one_shot_nonce"] == tap.get("intent_nonce")
+        and viewer.get("ai_comment_intent_nonce") == intent["one_shot_nonce"]
+        and isinstance(intent.get("fingerprint"),str) and intent["fingerprint"] and intent.get("invalidated") is False and tap.get("invalidated") is False
+        and tap.get("cell_proof_valid_at_tap") is True and tap.get("same_stage_no_navigation_before_tap") is True
+        and type(age) in (int, float) and type(ttl) in (int, float) and 0 <= age <= ttl == intent.get("ttl_ms")
+        and all(tap.get(k+"_before") and tap[k+"_before"] == tap.get(k+"_at_tap")
+                for k in ("navigation_generation", "scroll_generation"))
+    )
+    if not native_cell:
+        return None if already else {"scope": scope, "post": "", "reason": "skip_first_post_unproven"}
+    post = hashlib.sha256(":".join((intent["one_shot_nonce"], intent["fingerprint"],
+                                    viewer["proof_hash"])).encode()).hexdigest()
+    if already:
+        return {"scope": scope, "post": post, "reason": "skip_already_liked"}
+    caption = caption_from_verified_view(xml, handle, package)
+    return {"scope": scope, "post": post, **({"caption": caption} if caption else {"reason": "skip_context_unavailable"})}
+
+
+def post_first_work(binding, follow, observation, like):
+    """Join the visual observation to the Follow intent that keys the durable outbox."""
+    from follow_persistence_rpc import deterministic_action_id
+    from follow_persistence_intent import MUTATION_INTENT_SCHEMA
+
+    scope = {k: binding.get(k) for k in _STAGE_FIELDS}
+    if not all(isinstance(item,dict) for item in (follow, observation, like)):
+        return None
+    reason = observation.get("reason")
+    post = observation.get("post")
+    if reason == "skip_first_post_unproven":
+        if post != "":
+            return None
+    elif not isinstance(post,str) or re.fullmatch(r"[0-9a-f]{64}",post) is None:
+        return None
+    if (not all(scope.values()) or scope != observation.get("scope")
+            or observation.get("post") != like.get("ai_comment_observed_post")
+            or follow.get("receipt_schema") != MUTATION_INTENT_SCHEMA or follow.get("action_type") != "follow"
+            or any(follow.get(k) != scope[k] for k in
+                   ("account_id", "run_id", "request_id", "business_session_id", "worker_sha",
+                    "source_target_id", "candidate_username"))
+            or str(follow.get("attempt_id")) != str(scope["attempt_id"])):
+        return None
+    action = deterministic_action_id(scope["account_id"], scope["run_id"], scope["candidate_username"])
+    if follow.get("action_id") != action or follow.get("idempotency_key") != action:
+        return None
+    if observation.get("reason") == "skip_already_liked":
+        if not (like.get("real_tap_sent") is False and like.get("fresh_like_verified") is False
+                and like.get("skipped_reason") == "likes_skipped_already_liked"):
+            return None
+    elif not (like.get("fresh_like_verified") is True and like.get("real_tap_sent") is True
+              and like.get("like_action_state") == "LIKE_ACTION_PERFORMED_NOW" and like.get("liked_count") == 1):
+        return None
+    return {**scope, "action_id": action}
+
+
+def post_first_stage_proof(work, observation, lease):
+    state = observation.get("reason", "fresh")
+    message = f"{lease}:{work['account_id']}:{work['run_id']}:{work['action_id']}"
+    return {"ct": work["source_target_id"], "lease": hashlib.sha256(message.encode()).hexdigest(),
+            "follow": work["action_id"], "visual": observation["scope"]["action_id"],
+            "session": work["business_session_id"], "attempt": str(work["attempt_id"]),
+            "post": observation["post"], "observation": state}
 
 
 def _post_first_selection_trace(params, caption, call_rpc, stop_requested):
@@ -267,6 +369,9 @@ def _post_first_selection_trace(params, caption, call_rpc, stop_requested):
         return None
     if data is None:
         return {"reason": "skip_like_ack_unavailable"}
+    if isinstance(data, dict) and data.get("reason") == "skip_empty_bank" and all(
+            data.get(k) == v for k, v in scope.items()) and valid_ack_id(data.get("like_event_id")):
+        return {"reason": "skip_empty_bank"}
     started = time.monotonic()
     ready = Future()
     ready.set_result(data)

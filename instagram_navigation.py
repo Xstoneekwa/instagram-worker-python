@@ -37578,6 +37578,8 @@ def visual_like_open_post(
             ),
             "tap_ack": False,
         }
+        if stage_ctx_hash_ok and stage_ctx.get("ai_comment_intent_nonce"):
+            post_tap_verification_context["ai_comment_view_proof"] = stage_ctx["proof_hash"]
         _VISUAL_POST_LIKE_TAPS_RECORDED += 1
         log(
             "info",
@@ -59083,7 +59085,7 @@ def run_post_follow_post_likes_phase(
     expected_stage_binding: dict[str, Any] | None = None,
     ordering_v2_post_first_context: dict[str, Any] | None = None,
     open_like_ack: Callable[[dict[str, Any]], Any] | None = None,
-    observe_post_first_comment: Callable[[dict[str, str]], None] | None = None,
+    observe_post_first_comment: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
     Post-follow: like recent post(s) on the open candidate profile (V1: single post).
@@ -61757,7 +61759,7 @@ def run_post_follow_post_likes_phase(
                     ),
                     "likes_perf_post_open": dict(_viewer),
                 }
-                if comment_preview_enabled:
+                if comment_preview_enabled or observe_post_first:
                     _canary_preopened_out["post_open_intent"] = _intent_dispatch.get("intent_payload")
                     _canary_preopened_out["comment_cell_indices"] = (
                         _canary_grid_evidence.get("absolute_row_index"),
@@ -63001,7 +63003,7 @@ def run_post_follow_post_likes_phase(
                             **({"comment_cell_indices": (
                                 proof_metadata.get("absolute_row_index"),
                                 proof_metadata.get("absolute_column_index"),
-                            )} if comment_preview_enabled else {}),
+                            )} if comment_preview_enabled or observe_post_first else {}),
                             "post_open_stage_provenance": stage_provenance,
                             "likes_perf_post_open": dict(viewer_direct),
                         }
@@ -63527,6 +63529,8 @@ def run_post_follow_post_likes_phase(
             "navigation_generation": _post_ctx_navigation_generation,
             "stage_nonce": _post_ctx_nonce,
         }
+        if observe_post_first:
+            _post_ctx["ai_comment_intent_nonce"] = _post_ctx_stage_provenance.get("intent_nonce")
         _post_ctx["proof_hash"] = _post_open_context_v1_proof_hash(_post_ctx)
         open_out["post_open_context_v1"] = _post_ctx
         log(
@@ -63575,10 +63579,13 @@ def run_post_follow_post_likes_phase(
             if comment_preview_enabled and post_idx == 0:
                 out["ai_comment_trace"] = {"reason": "skip_already_liked"}
             if observe_post_first and post_idx == 0 and post_identity_confirmed and not device_action_latch.stop_requested():
-                from ai_comment_premium import first_cell
+                from ai_comment_premium import post_first_observation
 
-                if isinstance(open_out.get("post_open_intent"), dict) and first_cell(open_out, authoritative_binding, cand, pkg):
-                    observe_post_first_comment({"reason": "skip_already_liked"})
+                seen = post_first_observation(open_out, authoritative_binding, cand, pkg,
+                                              verified_view=target_count == 1, already=True)
+                if seen:
+                    out["ai_comment_observed_post"] = seen["post"]
+                    observe_post_first_comment(seen)
             out["like_action_state"] = "POST_ALREADY_LIKED_NO_ACTION"
             out["real_tap_sent"] = False
             out["fresh_like_verified"] = False
@@ -63802,20 +63809,17 @@ def run_post_follow_post_likes_phase(
                 pass
             if liked_verified:
                 if observe_post_first and post_idx == 0 and not device_action_latch.stop_requested():
-                    from ai_comment_premium import caption_from_verified_view, first_cell
+                    from ai_comment_premium import post_first_observation
 
-                    if (target_count == 1 and post_identity_confirmed and like_out.get("real_tap_sent") is True
-                            and isinstance(open_out.get("post_open_intent"), dict)
-                            and first_cell(open_out, authoritative_binding, cand, pkg)):
-                        # The viewer was attributed before the tap and continuity
-                        # was verified after it. Reuse only those existing captures.
-                        xml = ver.pop("comment_verified_xml", "") or post_open_audit.get("snapshot_xml") or ""
-                        caption = caption_from_verified_view(xml, cand, pkg)
-                        observe_post_first_comment({"caption": caption} if caption else {
-                            "reason": "skip_context_unavailable",
-                        })
-                    else:
-                        observe_post_first_comment({"reason": "skip_first_post_unproven"})
+                    seen = post_first_observation(
+                        open_out, authoritative_binding, cand, pkg,
+                        verified_view=target_count == 1 and post_identity_confirmed and like_out.get("real_tap_sent") is True,
+                        tap_context=like_out.get("post_tap_verification_context"),
+                        xml=ver.pop("comment_verified_xml", "") or post_open_audit.get("snapshot_xml") or "",
+                    )
+                    if seen:
+                        out["ai_comment_observed_post"] = seen["post"]
+                        observe_post_first_comment(seen)
                 if comment_preview_enabled and post_idx == 0:
                     from ai_comment_premium import first_cell, observe_committed_open_preview
 
@@ -65824,6 +65828,9 @@ def run_visual_candidate_post_follow_phase(
                 "return_ok": True,
                 "like_terminal_status": _like_terminal_status,
                 "like_terminal_reason": _like_terminal_reason,
+                **({"post_like_mode": "ordering_v2_post_first"} if ordering_v2_like else {}),
+                **({"ai_comment_post_first_v1": ordering_v2_like["ai_comment_post_first_v1"]}
+                   if "ai_comment_post_first_v1" in ordering_v2_like else {}),
                 "control_id": str((stage_binding or {}).get("control_id") or ""),
                 "worker_sha": str(
                     (stage_binding or {}).get("worker_sha") or ""

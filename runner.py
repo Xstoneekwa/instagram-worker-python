@@ -12748,7 +12748,7 @@ def _follow60_ordering_v2_prepare_candidate(
         orchestrator.begin(plan)
 
     precompleted: dict[str, Any] | None = None
-    _post_first_comment: dict[str, str] = {}
+    _post_first_comment: dict[str, Any] = {}
     if "like_verified" in loaded.stages:
         precompleted = {
             "ok": True,
@@ -24530,28 +24530,34 @@ def _run_followers_list_engine_session(
                 _ai_comment_kwargs = {}
                 _comment_lease = None
                 _post_first_comment = _ordering_v2.pop("post_first_comment", None)
+                _comment_work = _pf_expected_stage_binding
+                if _post_first_comment and _pf_expected_stage_binding and _ordering_v2.get("selected"):
+                    from ai_comment_premium import post_first_work
+
+                    _comment_work = post_first_work(
+                        {**_pf_expected_stage_binding, "source_target_id": _pf_source_target_id or str(target_id or "")},
+                        _follow_persistence_ctx or {}, _post_first_comment, _ordering_v2.get("precompleted_like_result") or {},
+                    )
                 if (
                     os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1"
-                    and _pf_expected_stage_binding and _pf_follow_ok
+                    and _comment_work and _pf_follow_ok and not (follow_out or {}).get("skipped_tap")
                     and ((_ordering_v2.get("selected") and _post_first_comment)
-                         or (not _ordering_v2.get("selected") and _follow_persist_ok is True))
-                    and not (follow_out or {}).get("skipped_tap")
-                    and (_follow_persistence_ctx or {}).get("action_id") == _pf_expected_stage_binding["action_id"]
+                         or (not _ordering_v2.get("selected") and _follow_persist_ok is True
+                             and (_follow_persistence_ctx or {}).get("action_id") == _comment_work["action_id"]))
                 ):
                     from ai_comment_premium import begin_open_like
 
                     _comment_worker = _run_control_dispatcher_worker_id()
                     try:
-                        _comment_lease = _device_lock_token_for_initial_gate(account_id, run_request_id, _comment_worker)
+                        _comment_lease = _device_lock_token_for_initial_gate(account_id, _comment_work["request_id"], _comment_worker)
                     except PreDeviceGateRejected:
                         _comment_lease = None
                     if _comment_lease and _ordering_v2.get("selected"):
-                        if "caption" in _post_first_comment:
-                            from ai_comment_premium import post_first_stage_proof
+                        from ai_comment_premium import post_first_stage_proof
 
-                            _ordering_v2["precompleted_like_result"]["ai_comment_post_first_v1"] = (
-                                post_first_stage_proof(_pf_expected_stage_binding, _comment_lease)
-                            )
+                        _ordering_v2["precompleted_like_result"]["ai_comment_post_first_v1"] = (
+                            post_first_stage_proof(_comment_work, _post_first_comment, _comment_lease)
+                        )
                     elif _comment_lease:
                         _ai_comment_kwargs["open_like_ack"] = lambda facts: begin_open_like(
                             _pf_expected_stage_binding, source_profile_username, _comment_worker, _comment_lease, facts,
@@ -24880,7 +24886,7 @@ def _run_followers_list_engine_session(
                     try:
                         from ai_comment_premium import submit_selection_trace
 
-                        submit_selection_trace(_pf_expected_stage_binding, _comment_trace, _comment_worker,
+                        submit_selection_trace(_comment_work, _comment_trace, _comment_worker,
                                                _comment_lease, stop_requested=device_action_latch.stop_requested,
                                                **({"post_first": _post_first_comment}
                                                   if _ordering_v2.get("selected") else {}))
