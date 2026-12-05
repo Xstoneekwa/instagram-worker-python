@@ -24,6 +24,7 @@ from runtime_artifacts import runtime_home
 
 
 OUTBOX_SCHEMA = "FOLLOW_60S_POST_FOLLOW_OUTBOX_V2"
+VERIFIED_LIKE = "independent_like_verified"
 VALID_STAGES = (
     "mute_posts_verified",
     "mute_stories_verified",
@@ -193,7 +194,7 @@ def journal_stage(
     }
     if (
         any(not values[key] for key in values)
-        or values["stage"] not in VALID_STAGES
+        or values["stage"] not in (*VALID_STAGES, VERIFIED_LIKE)
         or int(attempt_id or 0) < 1
     ):
         raise ValueError("follow60_stage_binding_missing_or_invalid")
@@ -233,6 +234,15 @@ def journal_stage(
             ),
         )
         inserted = cur.rowcount == 1
+        if not inserted and stage == VERIFIED_LIKE:
+            prior = conn.execute("""
+                select original_request_id,candidate_username,source_profile,attempt_id,
+                       business_session_id,payload_json from post_follow_stage_receipts
+                where account_id=? and original_run_id=? and action_id_hash=? and stage=?
+            """, (account_id, original_run_id, digest, stage)).fetchone()
+            if prior != (request_id, values["candidate_username"], values["source_profile"],
+                         attempt_id, business_session_id, payload_json):
+                raise ValueError("verified_like_local_binding_conflict")
         if (not inserted and stage == "like_verified"
                 and cleaned_payload.get("phase_outcome") in {"success", "failed_safe_continue"}
                 and isinstance(cleaned_payload.get("timings_ms"), dict)):
@@ -262,7 +272,7 @@ def journal_stage(
     }
 
 
-def _load_groups(path: Path = DEFAULT_PATH) -> list[list[dict[str, Any]]]:
+def _load_groups(path: Path = DEFAULT_PATH, *, accounting: bool = False) -> list[list[dict[str, Any]]]:
     if not path.exists():
         return []
     with _connect(path) as conn:
@@ -275,8 +285,9 @@ def _load_groups(path: Path = DEFAULT_PATH) -> list[list[dict[str, Any]]]:
                    proof_type_redacted, idempotency_key, cycle_complete,
                    delivery_status, attempt_count, last_error_redacted, payload_json
             from post_follow_stage_receipts
+            where (stage = ?) = ?
             order by created_at_monotonic, stage
-            """
+            """, (VERIFIED_LIKE, int(accounting))
         ).fetchall()
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
@@ -295,6 +306,48 @@ def _load_groups(path: Path = DEFAULT_PATH) -> list[list[dict[str, Any]]]:
         grouped[(row[1], row[2], row[5])].append(record)
     return list(grouped.values())
 
+
+
+def pending_verified_like_keys(run: str, path: Path = DEFAULT_PATH) -> list[str]:
+    return ["follow60:v2:" + group[0]["action_id_hash"] + ":like_verified"
+            for group in _load_groups(path, accounting=True) if group[0]["original_run_id"] == run]
+
+
+def flush_verified_likes(*, account="", run="", path=DEFAULT_PATH):
+    """Deliver the original stage only. Completion and permission to resume have separate owners."""
+    import supabase_client
+    from uuid import UUID
+
+    if not account and not run:
+        raise ValueError("verified_like_recovery_scope_required")
+    for group in _load_groups(path, accounting=True):
+        row = group[0]
+        if (account and row["account_id"] != account) or (run and row["original_run_id"] != run):
+            continue
+        expected = {
+            "account": row["account_id"], "run": row["original_run_id"],
+            "request": row["original_request_id"], "action": row["action_id"],
+            "post": row["payload"]["post"], "key": "follow60:v2:" + row["action_id_hash"] + ":like_verified",
+        }
+        args = {
+            "p_account": expected["account"], "p_run": expected["run"], "p_request": expected["request"],
+            "p_action": expected["action"], "p_username": row["candidate_username"], "p_source": row["source_profile"],
+            "p_attempt": row["attempt_id"], "p_session": row["business_session_id"], "p_at": row["event_at"],
+            "p_proof": row["payload"],
+        }
+        try:
+            ack = supabase_client.call_rpc_once("persist_follow60_verified_like_v1", args)
+            if any(ack.get(k) != v for k, v in expected.items()) or str(UUID(ack["event"])) != ack["event"]:
+                raise ValueError("verified_like_ack_binding_mismatch")
+        except Exception as exc:
+            log("error", "verified_like_outbox_pending", run_id=expected["run"], error=_redact_error(exc))
+            return False
+        with _connect(path) as conn:
+            conn.execute("""delete from post_follow_stage_receipts where account_id=? and original_run_id=?
+                and action_id_hash=? and stage=? and original_request_id=? and event_at=? and payload_json=?""",
+                (expected["account"], expected["run"], row["action_id_hash"], VERIFIED_LIKE, expected["request"],
+                 row["event_at"], json.dumps(row["payload"],sort_keys=True,separators=(",",":"))))
+    return True
 
 
 def _wire_open_prefix(group):
@@ -457,7 +510,7 @@ def _delete_confirmed(
         cur = conn.execute(
             """
             delete from post_follow_stage_receipts
-            where account_id=? and original_run_id=? and action_id_hash=?
+            where stage <> 'independent_like_verified' and account_id=? and original_run_id=? and action_id_hash=?
               and not exists (
                 select 1 from post_follow_stage_receipts pending
                  where pending.account_id=? and pending.original_run_id=? and pending.action_id_hash=?
@@ -476,7 +529,7 @@ def _delete_confirmed(
             """, (*work, *work, require_no_return, closed_like_id, original_fingerprint, original_fingerprint),
         )
         remaining = cur.rowcount == 0 and conn.execute(
-            "select 1 from post_follow_stage_receipts where account_id=? and original_run_id=? and action_id_hash=? limit 1",
+            "select 1 from post_follow_stage_receipts where stage <> 'independent_like_verified' and account_id=? and original_run_id=? and action_id_hash=? limit 1",
             work,
         ).fetchone()
         conn.commit()

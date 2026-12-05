@@ -1172,7 +1172,7 @@ def load_run_row(run_id: str, *, request_timeout: float | None = None,
         **({"request_timeout": request_timeout} if request_timeout is not None else {}),
         **({"max_retries": max_retries} if max_retries is not None else {}),
         query={
-            "select": "id,account_id,status,performance_summary,total_follow,started_at,updated_at",
+            "select": "id,account_id,status,performance_summary,total_follow,total_like,started_at,updated_at",
             "id": f"eq.{rid}",
             "limit": "1",
         },
@@ -1614,6 +1614,12 @@ def update_run_status(
             body["total_follow"] = max(0, int(session_counters.get("follows") or 0))
         if session_counters.get("likes") is not None:
             body["total_like"] = max(0, int(session_counters.get("likes") or 0))
+    if "total_like" in body:
+        import post_follow_stage_outbox
+        pending_keys = post_follow_stage_outbox.pending_verified_like_keys(run_id)
+        if pending_keys and not post_follow_stage_outbox.flush_verified_likes(run=run_id):
+            # The locked run row resolves lost ACKs against the exact original stages.
+            body["performance_summary"] = {**performance_summary, "pending_verified_like_keys_v1": pending_keys}
     if status == "completed":
         body["finished_at"] = now
         body["completed_at"] = now

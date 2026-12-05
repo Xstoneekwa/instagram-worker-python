@@ -1417,6 +1417,9 @@ def _persist_precompleted_like_after_follow_failure(
 ) -> tuple[bool, int]:
     """Persist an already-verified post-first Like independently of Follow."""
     like_result = dict(precompleted_like_result or {})
+    if like_result.get("verified_like_accounted") is True:
+        import post_follow_stage_outbox
+        return post_follow_stage_outbox.flush_verified_likes(account=account_id, run=run_id), 0
     phase_outcome = str(like_result.get("phase_outcome") or "").strip()
     liked_count = max(0, int(like_result.get("liked_count") or 0))
     if phase_outcome not in {"success", "partial_success"} or liked_count <= 0:
@@ -1479,6 +1482,14 @@ def _persist_precompleted_like_after_follow_failure(
         safe_to_continue_candidate=ok,
     )
     return ok, liked_count if ok else 0
+
+
+def _restore_verified_like_session(account_id: str, run_id: str) -> bool:
+    row = supabase_client.load_run_row(run_id)
+    if not row or row.get("account_id") != account_id or "total_like" not in row:
+        return False
+    _SESSION_COUNTERS["likes"] = max(_SESSION_COUNTERS["likes"], int(row["total_like"] or 0))
+    return True
 
 
 def _reset_session_counters() -> None:
@@ -12791,6 +12802,37 @@ def _follow60_ordering_v2_prepare_candidate(
 
         def _post_like_engine(ordering_context: dict[str, Any]) -> dict[str, Any]:
             comment_args = {}
+            if _mainline_mode:
+                from follow_persistence_rpc import deterministic_action_id
+                import post_follow_stage_outbox as outbox
+
+                def journal_verified_like(post, generation, method):
+                    import instagram_ui_profile_v1
+                    ui = instagram_ui_profile_v1.snapshot() or {}
+                    if (not ui.get("root_business_session_id") or ui.get("package") != pkg
+                            or any(ui.get(k) != stage_binding[k] for k in ("account_id","run_id","request_id","attempt_id"))):
+                        raise ValueError("verified_like_native_run_binding_mismatch")
+                    observed_at = datetime.now(timezone.utc).isoformat()
+                    proof = {
+                        "post": post, "generation": str(generation), "stable": stable.proof_hash,
+                        "ct": target_id, "root": ui["root_business_session_id"], "worker": stage_binding["worker_sha"],
+                        "visual": action_id, "method": method,
+                    }
+                    receipt = outbox.journal_stage(
+                        account_id=account_id, original_run_id=run_id, request_id=request_id,
+                        action_id=deterministic_action_id(account_id, run_id, candidate_username),
+                        stage=outbox.VERIFIED_LIKE, candidate_username=candidate_username,
+                        source_profile=source_profile_username, attempt_id=attempt_id,
+                        business_session_id=business_session_id, verified_at=observed_at, payload=proof,
+                    )
+                    if receipt["inserted"]:
+                        for key in ("likes","interactions","successful_interactions"):
+                            _SESSION_COUNTERS[key] = int(_SESSION_COUNTERS.get(key) or 0) + 1
+
+                    return {"proof": proof, "observed_at": observed_at}
+
+                comment_args.update(journal_verified_like=journal_verified_like,
+                    journal_opened_post=lambda: store.apply_receipt("post_opened", {"method":"SAFE","v5_required":True}))
             registration = None
             if _mainline_mode and os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1":
                 import instagram_ui_profile_v1
@@ -13120,6 +13162,8 @@ def _flush_startup_follow60_outbox(binding, resume_policy):
     import post_follow_stage_outbox
     from ai_comment_premium import reconcile_open_like
 
+    if not post_follow_stage_outbox.flush_verified_likes(account=binding["account_id"]):
+        return {"ok": False, "reason": "verified_like_persistence_pending"}
     worker = _run_control_dispatcher_worker_id()
     args = (binding["account_id"], binding["request_id"], worker)
     try:
@@ -24764,7 +24808,7 @@ def _run_followers_list_engine_session(
                         _pf.get("likes") if isinstance(_pf.get("likes"), dict) else {}
                     )
                     _liked_n_v2 = int(_likes_pf_v2.get("liked_count") or 0)
-                    if _critical_persist_ok and _liked_n_v2 > 0:
+                    if _critical_persist_ok and _liked_n_v2 > 0 and not (_ordering_v2.get("precompleted_like_result") or {}).get("verified_like_accounted"):
                         _SESSION_COUNTERS["likes"] = int(
                             _SESSION_COUNTERS.get("likes") or 0
                         ) + _liked_n_v2
@@ -24901,7 +24945,8 @@ def _run_followers_list_engine_session(
                     _likes_pf = _pf.get("likes") if isinstance(_pf.get("likes"), dict) else {}
                     _likes_phase = str(_likes_pf.get("phase_outcome") or "")
                     _liked_n = int(_likes_pf.get("liked_count") or 0)
-                    if _likes_phase in ("success", "partial_success") and _liked_n > 0:
+                    if (_likes_phase in ("success", "partial_success") and _liked_n > 0
+                            and not (_ordering_v2.get("precompleted_like_result") or {}).get("verified_like_accounted")):
                         _SESSION_COUNTERS["likes"] = int(_SESSION_COUNTERS.get("likes") or 0) + _liked_n
                         _SESSION_COUNTERS["interactions"] = int(_SESSION_COUNTERS.get("interactions") or 0) + _liked_n
                         _schedule_deferred_post_return_supabase_step(
@@ -27500,6 +27545,10 @@ def _main_impl() -> int:
                     pending=_startup_replay.get("pending"),
                     device_actions_started=False,
                 )
+                return 96
+
+            # Same-run recovery must include previously committed units in the admission budget.
+            if not _restore_verified_like_session(account_id, run_id):
                 return 96
 
             def _mainline_no_barrier(*_args: Any, **_kwargs: Any) -> bool:

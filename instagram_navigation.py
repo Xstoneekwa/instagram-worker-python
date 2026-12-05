@@ -37578,6 +37578,8 @@ def visual_like_open_post(
             ),
             "tap_ack": False,
         }
+        if stage_ctx_hash_ok and stage_binding_ok and stage_ctx.get("journal_verified_like"):
+            post_tap_verification_context["verified_like_view_proof"] = stage_ctx["proof_hash"]
         if stage_ctx_hash_ok and stage_ctx.get("ai_comment_intent_nonce"):
             post_tap_verification_context["ai_comment_view_proof"] = stage_ctx["proof_hash"]
         _VISUAL_POST_LIKE_TAPS_RECORDED += 1
@@ -59089,6 +59091,8 @@ def run_post_follow_post_likes_phase(
     comment_execution=None,
     observe_post_first_comment: Callable[[dict[str, Any]], None] | None = None,
     comment_v2_visit=None,
+    journal_verified_like=None,
+    journal_opened_post=None,
 ) -> dict[str, Any]:
     """
     Post-follow: like recent post(s) on the open candidate profile (V1: single post).
@@ -63532,6 +63536,8 @@ def run_post_follow_post_likes_phase(
             "navigation_generation": _post_ctx_navigation_generation,
             "stage_nonce": _post_ctx_nonce,
         }
+        if journal_verified_like is not None:
+            _post_ctx["journal_verified_like"] = True
         if observe_post_first:
             _post_ctx["ai_comment_intent_nonce"] = _post_ctx_stage_provenance.get("intent_nonce")
         _post_ctx["proof_hash"] = _post_open_context_v1_proof_hash(_post_ctx)
@@ -63674,6 +63680,8 @@ def run_post_follow_post_likes_phase(
                 per_post=per_post,
             )
 
+        if journal_opened_post is not None:
+            journal_opened_post()
         _like_accum: dict[str, Any] = {}
         t_like_wall0 = time.perf_counter()
         like_out = visual_like_open_post(
@@ -63768,6 +63776,24 @@ def run_post_follow_post_likes_phase(
                 (time.perf_counter() - t_ver) * 1000, 2
             )
             liked_verified = bool(ver.get("liked_verified"))
+            if liked_verified and journal_verified_like is not None:
+                tap = like_out.get("post_tap_verification_context") or {}
+                view = open_out["post_open_context_v1"]
+                if (post_idx != 0 or target_count != 1 or not post_identity_confirmed
+                        or al_pre.get("already_liked") is not False or tap.get("tap_ack") is not True
+                        or tap.get("version") != "PostTapLikeVerifyV1" or tap.get("package") != pkg
+                        or tap.get("v5_positive") is not True or tap.get("story_or_highlight_detected") is not False
+                        or tap.get("activity") != view.get("activity") or tap.get("verified_like_view_proof") != view["proof_hash"]
+                        or not ver.get("verification_method")
+                        or not view.get("navigation_generation") or not view.get("source_cell_fingerprint")
+                        or any(view.get(k) != authoritative_binding.get(k) or tap.get(k) != view[k]
+                               for k in ("account_id","run_id","request_id","action_id","attempt_id",
+                                         "business_session_id","candidate_username"))):
+                    raise ValueError("verified_like_native_attribution_unresolved")
+                out["verified_like_observation"] = journal_verified_like(
+                    view["proof_hash"], view["navigation_generation"], ver["verification_method"]
+                )
+                out["verified_like_accounted"] = True
             post_rec["verification_method"] = ver.get("verification_method")
             _likes_perf_ctx["like_verify_ms"] = timings[f"verify_post_{post_idx}_ms"]
             _likes_perf_ctx["verify_attempts_count"] = ver.get("verify_attempts_count")
@@ -65295,6 +65321,8 @@ def run_visual_candidate_post_follow_phase(
                     "fresh_like_verified": True,
                     "candidate_username": cand,
                     "action_id": vcid,
+                    **({"verified_like_observation": ordering_v2_like["verified_like_observation"]}
+                       if ordering_v2_like.get("verified_like_accounted") else {}),
                     **({"ai_comment_post_first_v1": ordering_v2_like["ai_comment_post_first_v1"]}
                        if "ai_comment_post_first_v1" in ordering_v2_like else {}),
                 },
