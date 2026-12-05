@@ -42,6 +42,25 @@ def select(future, xml, **kw):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_split_446_first_media_and_caption_provenance(self):
+        from tests.test_ai_comment_physical import FixtureAndroidDevice, SimulatedPhone
+        phone=SimulatedPhone(446)
+        phone.post="p/fixture"
+        xml=FixtureAndroidDevice(phone,"cand","Le sol du jardin").dump_hierarchy()
+        read=lambda frame:premium.caption_from_verified_view(frame,"cand",PACKAGE)
+        self.assertEqual(read(xml),"Le sol du jardin")
+        self.assertEqual(read(xml.replace("</hierarchy>","<node package='wrong'></node></hierarchy>")),"Le sol du jardin")
+        for frame in (xml.replace("row_feed_caption","row_comment_textview_comment"),
+                      xml.replace("row_feed_caption","unlabelled"),xml.replace("Le sol du jardin","Le sol…"),
+                      xml.replace('text="cand"','text="other"'),
+                      xml.replace('resource-id="'+PACKAGE+':id/row_feed_caption"', 'package-ignored="x" visible-to-user="false"'),
+                      xml.replace('resource-id="'+PACKAGE+':id/row_feed_caption"', 'resource-id="another:id/row_feed_caption"'),
+                      xml.replace("row_feed_photo_profile_name","collaborator"),
+                      xml.replace("row_feed_button_comment","no_comment_control")):
+            self.assertEqual(read(frame),"")
+        neighbor='<node><node resource-id="'+PACKAGE+':id/row_feed_caption" text="Other post"/></node>'
+        self.assertEqual(read(xml.replace("</hierarchy>",neighbor+"</hierarchy>")),"Le sol du jardin")
+
     def test_synthetic_attributed_caption_hashtags_and_languages(self):
         for version in (372,446):
             with self.subTest(version=version):

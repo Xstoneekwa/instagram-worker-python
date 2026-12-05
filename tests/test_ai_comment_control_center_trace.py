@@ -64,11 +64,14 @@ class TraceTest(unittest.TestCase):
                     (verified if path=="verified" else opened[path] if path else opened)[key] = value
                 got = premium.post_first_observation(opened,binding,"cand",PACKAGE,verified_view=True,
                                                      xml=fixture(),tap_context=verified)
+                self.assertEqual(premium.first_cell(opened,binding,"cand",PACKAGE,tap_context=verified),not key)
                 if key:
                     self.assertEqual(got["reason"],"skip_first_post_unproven")
                     self.assertFalse(got["post"])
                 else:
-                    self.assertEqual(got["caption"],"Le sol du jardin #paillage_organique")
+                    self.assertNotIn("caption", got)
+                    self.assertEqual(got["reason"], "skip_follow_not_persisted_at_open")
+                    self.assertEqual(got["open"]["signal"], "fr")
                     self.assertEqual(len(got["post"]),64)
                     self.assertEqual(premium.post_first_observation(opened,binding,"cand",PACKAGE,
                                      verified_view=True,already=True)["reason"],"skip_already_liked")
@@ -95,42 +98,33 @@ class TraceTest(unittest.TestCase):
         for key in binding:
             self.assertIsNone(premium.post_first_work(dict(binding,**{key:"other"}),follow,seen,like),key)
 
-    def test_post_first_background_preview_reuses_selector_and_never_sends_caption(self):
-        caption = "Le sol du jardin #paillage_organique"
+    def test_post_first_persists_the_decision_made_on_the_open_post(self):
+        binding = dict(BINDING, candidate_username="cand", attempt_id=1, business_session_id="session",
+                       worker_sha="a"*40, control_id="r")
+        opened, verified = native_envelope(binding)
+        observation = premium.post_first_observation(opened, binding, "cand", PACKAGE, verified_view=True,
+                                                    xml=fixture(), tap_context=verified)
         pending = []
         with mock.patch.object(premium.threading, "Thread",
                                side_effect=lambda target, **_: SimpleNamespace(start=lambda: pending.append(target))):
-            self.assertTrue(premium.submit_selection_trace(
-                BINDING, None, "worker", ACK, stop_requested=lambda: False, post_first={"caption": caption}))
-            self.assertFalse(premium.submit_selection_trace(
-                BINDING, {"reason": "skip_already_liked"}, "worker", ACK, stop_requested=lambda: False,
-                post_first={"caption": caption}))
-            with mock.patch("supabase_client.call_rpc_once", side_effect=[ready().result(), True]) as rpc:
-                rpc.assert_not_called()
-                pending[0]()
-        lookup, record = [call.args for call in rpc.call_args_list]
-        self.assertEqual(lookup[0], "ai_comment_post_first_preview_v1")
-        self.assertEqual(record[0], "record_ai_comment_selection_v1")
-        self.assertEqual(record[1]["p_reason"], "selected_preview")
-        self.assertEqual(record[1]["p_like_event"], ACK)
-        self.assertNotIn(caption, repr(rpc.call_args_list))
-
-    def test_post_first_stop_between_preview_and_trace_clears_the_work(self):
-        pending = []
-        stop = Event()
-        with mock.patch.object(premium.threading, "Thread",
-                               side_effect=lambda target, **_: SimpleNamespace(start=lambda: pending.append(target))):
-            self.assertTrue(premium.submit_selection_trace(
-                BINDING, None, "worker", ACK, stop_requested=stop.is_set, post_first={"caption": "Le sol du jardin"}))
-
-        def preview(*_args, **_kwargs):
-            stop.set()
-            return ready().result()
-
-        with mock.patch("supabase_client.call_rpc_once", side_effect=preview) as rpc:
-            pending[0]()
-        rpc.assert_called_once()
-        self.assertEqual(rpc.call_args.args[0], "ai_comment_post_first_preview_v1")
+            for cancelled in (False, True):
+                stop = Event()
+                self.assertTrue(premium.submit_selection_trace(binding, None, "worker", ACK,
+                                                               stop_requested=stop.is_set, post_first=observation))
+                if cancelled:
+                    stop.set()
+                with mock.patch("supabase_client.call_rpc_once", return_value=True) as rpc:
+                    pending.pop()()
+                    if cancelled:
+                        rpc.assert_not_called()
+                    else:
+                        rpc.assert_called_once()
+                        name, body = rpc.call_args.args
+                        self.assertEqual(name, "record_ai_comment_open_selection_v1")
+                        self.assertEqual(body["p_reason"], "skip_follow_not_persisted_at_open")
+                        self.assertEqual(body["p_open"], observation["open"])
+                        self.assertNotIn("paillage", repr(body))
+                        self.assertIsNone(body["p_bank_index"])
 
     def test_372_446_keep_selection_and_expose_only_bank_reference(self):
         for version in (372, 446):
@@ -141,7 +135,7 @@ class TraceTest(unittest.TestCase):
                 reason, metadata = premium.observe_committed_open_preview(*args)
                 self.assertEqual(reason, "selected_preview")
                 self.assertEqual(set(metadata), {
-                    "reason", "language", "bank_revision", "bank_index", "like_event", "elapsed_ms", "client", "company",
+                    "reason", "language", "bank_revision", "bank_index", "like_event", "elapsed_ms", "client", "company", "open",
                 })
                 self.assertEqual((metadata["bank_revision"], metadata["bank_index"], metadata["language"]), (1, 0, "fr"))
                 self.assertGreaterEqual(metadata["elapsed_ms"], 0)

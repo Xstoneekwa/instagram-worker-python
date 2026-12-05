@@ -24561,6 +24561,19 @@ def _run_followers_list_engine_session(
                         _ai_comment_kwargs["open_like_ack"] = lambda facts: begin_open_like(
                             _pf_expected_stage_binding, source_profile_username, _comment_worker, _comment_lease, facts,
                         )
+                        def execute_selected_comment(scope, decision, wording, versions, xml, author):
+                            import instagram_ui_profile_v1
+                            from ai_comment_physical import run_selected_open
+                            binding = instagram_ui_profile_v1.snapshot()
+                            if not binding or binding.get("package") != pkg:
+                                return "skip_closed"
+                            return run_selected_open(
+                                d, scope, decision, wording, versions=versions, xml=xml, binding=binding,
+                                actor=_verified_current_account_key, author=author, worker=_comment_worker,
+                                lease=_comment_lease, stopped=device_action_latch.stop_requested,
+                                rpc=supabase_client.call_rpc_once,
+                            )
+                        _ai_comment_kwargs["comment_execution"] = execute_selected_comment
                 _pf = run_visual_candidate_post_follow_phase(
                     d,
                     pkg=pkg,
@@ -24587,6 +24600,10 @@ def _run_followers_list_engine_session(
                     follow_mutation_state=_pf_follow_mutation_state,
                 )
                 _comment_trace = None
+                if _pf.get("return_failure_reason") == "ai_comment_progression_held":
+                    _eng_log("followers_list_engine_return_failed", "failed", "ai_comment_progression_held",
+                             {"return_ct_exact": False})
+                    return 42
                 if _comment_lease and isinstance(_pf.get("likes"), dict):
                     _comment_trace = _pf["likes"].pop("ai_comment_trace", None)
                 _critical_persist_t0 = time.perf_counter()

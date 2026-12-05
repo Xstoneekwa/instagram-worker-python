@@ -37776,7 +37776,7 @@ def visual_return_to_profile_from_post(
     expected_profile_username: str | None = None,
     initial_hierarchy_xml: str = "",
     open_surface_kind: str = "post",
-    before_post_back: Callable[[], None] | None = None,
+    before_post_back: Callable[[], bool | None] | None = None,
 ) -> dict[str, Any]:
     """Recover one proved post/story depth to the exact candidate profile.
 
@@ -37906,7 +37906,8 @@ def visual_return_to_profile_from_post(
             }
 
     if before_post_back and open_surface_kind == "post" and not base_out["not_now_clicked"]:
-        before_post_back()
+        if before_post_back() is False:
+            return {**base_out, "failure_reason": "ai_comment_progression_held"}
     try:
         d.press("back")
         base_out["back_count"] = 1
@@ -59085,6 +59086,7 @@ def run_post_follow_post_likes_phase(
     expected_stage_binding: dict[str, Any] | None = None,
     ordering_v2_post_first_context: dict[str, Any] | None = None,
     open_like_ack: Callable[[dict[str, Any]], Any] | None = None,
+    comment_execution=None,
     observe_post_first_comment: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -63582,7 +63584,8 @@ def run_post_follow_post_likes_phase(
                 from ai_comment_premium import post_first_observation
 
                 seen = post_first_observation(open_out, authoritative_binding, cand, pkg,
-                                              verified_view=target_count == 1, already=True)
+                                              verified_view=target_count == 1, already=True,
+                                              xml=post_open_audit.get("snapshot_xml") or "")
                 if seen:
                     out["ai_comment_observed_post"] = seen["post"]
                     observe_post_first_comment(seen)
@@ -63828,7 +63831,8 @@ def run_post_follow_post_likes_phase(
                     out["ai_comment_trace"] = {"reason": "skip_first_post_unproven"}
                     if (target_count == 1 and caption_xml and like_out.get("real_tap_sent") is True
                             and post_identity_confirmed and not device_action_latch.stop_requested()
-                            and first_cell(open_out, authoritative_binding, cand, pkg)):
+                            and first_cell(open_out, authoritative_binding, cand, pkg,
+                                           tap_context=like_out.get("post_tap_verification_context"))):
                         out["ai_comment_preview"] = "skip_like_ack_unavailable"
                         out["ai_comment_trace"] = {"reason": "skip_like_ack_unavailable"}
                         try:
@@ -63841,15 +63845,35 @@ def run_post_follow_post_likes_phase(
 
                         if ack is not None:
                             def before_post_back():
+                                execution_admitted = False
                                 try:
                                     if device_action_latch.stop_requested():
                                         return
                                     scope, future = ack
                                     deadline = time.monotonic() + min(0.002, budget_s - (time.perf_counter() - t_all))
-                                    reason, trace = observe_committed_open_preview(future, scope, caption_xml, cand, pkg, deadline)
+                                    optional = {}
+                                    if comment_execution is not None:
+                                        def on_selected(wording, decision):
+                                            nonlocal execution_admitted
+                                            preview = (future.result() or {}).get("preview") or {}
+                                            versions = preview.get("publication_versions")
+                                            if not isinstance(versions, list) or not versions:
+                                                return "skip_closed"
+                                            execution_admitted = True
+                                            return comment_execution(scope, decision, wording, versions, caption_xml, cand)
+                                        optional["on_selected"] = on_selected
+                                    reason, trace = observe_committed_open_preview(
+                                        future, scope, caption_xml, cand, pkg, deadline, **optional
+                                    )
                                     out["ai_comment_preview"] = reason
                                     out["ai_comment_trace"] = trace
+                                    if str(trace.get("execution", "")).startswith("hold_"):
+                                        device_action_latch.request_stop(reason="ai_comment_progression_held")
+                                        return False
                                 except Exception:
+                                    if execution_admitted:
+                                        device_action_latch.request_stop(reason="ai_comment_execution_unverified")
+                                        return False
                                     out["ai_comment_preview"] = "skip_like_ack_unavailable"
                 log(
                     "info",
@@ -63970,6 +63994,10 @@ def run_post_follow_post_likes_phase(
             ),
             open_surface_kind="post",
         )
+        if ret_ok.get("failure_reason") == "ai_comment_progression_held":
+            return _finish(phase_outcome="failed", skipped_reason="ai_comment_progression_held",
+                           skipped=False, ok=False, attempted_count=attempted_count, liked_count=liked_count,
+                           skipped_already_liked_count=skipped_already, failed_navigation_count=failed_nav, per_post=per_post)
         _likes_perf_ctx["return_to_profile_ms"] = round(
             (time.perf_counter() - _t_ret_ok0) * 1000.0, 2
         )
@@ -64436,6 +64464,7 @@ def run_visual_candidate_post_follow_phase(
     skipped_tap: bool,
     det: dict[str, Any] | None,
     open_like_ack: Callable[[dict[str, Any]], Any] | None = None,
+    comment_execution=None,
     session_likes_used: int = 0,
     own_unified_xml_list: bool = False,
     follow_context: Any | None = None,
@@ -65470,6 +65499,7 @@ def run_visual_candidate_post_follow_phase(
                     else candidate_profile_context
                 ),
                 **({"open_like_ack": open_like_ack} if open_like_ack else {}),
+                **({"comment_execution": comment_execution} if comment_execution is not None else {}),
                 expected_stage_binding=dict(stage_binding or {}),
             )
             if (
@@ -65495,6 +65525,10 @@ def run_visual_candidate_post_follow_phase(
                     },
                 )
     _post_follow_like_mark_phase_terminal(likes_out)
+    if likes_out.get("skipped_reason") == "ai_comment_progression_held":
+        return {"ok": False, "likes": likes_out, "return_ok": False, "final_ct_exact": False,
+                "return_failure_reason": "ai_comment_progression_held",
+                "stage_persist_results": dict(stage_persist_results)}
     likes_recoverable_failure = bool(
         str(likes_out.get("phase_outcome") or "") == "failed_safe_continue"
         or int(likes_out.get("post_follow_likes_recoverable_failure_count") or 0) > 0

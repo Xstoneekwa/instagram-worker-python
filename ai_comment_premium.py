@@ -49,12 +49,18 @@ def valid_ack_id(value):
         return False
 
 
-def first_cell(opened, binding, handle, package):
+def first_cell(opened, binding, handle, package, *, tap_context=None):
     if opened.get("ok") is not True or opened.get("post_detected") is not True:
         return False
     intent = opened.get("post_open_intent")
     if isinstance(intent, dict):
         indices = opened.get("comment_cell_indices")
+        if indices == (1,1) and intent.get("source_branch") == "SAFE":
+            # This producer uses one-based positions; authenticate both the grid
+            # provenance and the independent post-tap receipt before accepting it.
+            observed = post_first_observation(opened,binding,handle,package,
+                                              verified_view=True,tap_context=tap_context)
+            return bool(observed and observed.get("post"))
         if not isinstance(indices, tuple) or len(indices) != 2 or any(type(i) is not int or i != 0 for i in indices):
             return False
         return (
@@ -90,6 +96,64 @@ def begin_bound_preview(binding, worker):
     return (scope, future) if future is not None else None
 
 
+def _split_feed_caption(root, handle, prefix):
+    """Attribute a caption only inside the first header/media/footer group."""
+    def visible(n):
+        return n.get("visible-to-user") != "false"
+
+    def named(n, name):
+        return [x for x in n.iter("node") if visible(x) and x.get("resource-id") == prefix + name]
+
+    lists = named(root, "list")
+    if len(lists) != 1:
+        return ""
+    cells = [n for n in lists[0] if visible(n)]
+    if len(cells) < 3:
+        return ""
+    header, media, footer = cells[:3]
+    if len(named(header, "row_feed_profile_header")) != 1 or len(named(media, "zoomable_view_container")) != 1:
+        return ""
+    authors = named(header, "row_feed_photo_profile_name")
+    if len(authors) != 1 or authors[0].get("text", "").casefold() != handle.casefold():
+        return ""
+    if named(media, "row_feed_profile_header") or named(footer, "row_feed_profile_header"):
+        return ""
+    if any("collab" in x.get("resource-id","").casefold() for x in header.iter()):
+        return ""
+    if len(named(footer, "row_feed_button_comment")) != 1:
+        return ""
+    # The same unlabelled IgTextLayoutView can display an author's own comment.
+    # Even an exact username prefix does not establish caption provenance.
+    captions = named(footer, "row_feed_caption")
+    if len(captions) != 1:
+        return ""
+    text = captions[0].get("text", "").strip()
+    if text.casefold().startswith(handle.casefold() + " "):
+        text = text[len(handle):].strip()
+    return _complete_caption(text)
+
+
+def _complete_caption(text):
+    if not 0 < len(text) <= 2200 or re.search(r"(?:…|\.\.\.)(?:\s*(?:more|plus|voir plus))?$", text, re.I):
+        return ""
+    return text
+
+
+def open_context(caption):
+    if not caption:
+        return {"context": "unavailable", "signal": None}
+    vocabulary = set(words(caption))
+    fr, en = len(_FR & vocabulary), len(_EN & vocabulary)
+    ambiguous = vocabulary.intersection(("pas", "sans", "jamais", "aucun", "no", "not", "without", "never", "isn", "don"))
+    signal = None
+    if not ambiguous:
+        if fr >= 2 and not en:
+            signal = "fr"
+        elif en >= 2 and not fr:
+            signal = "en"
+    return {"context": "attributed", "signal": signal}
+
+
 def caption_from_verified_view(xml, handle, package):
     """Read only the already verified XML snapshot. Require one visible attributed caption."""
     if not isinstance(xml, str) or not xml or len(xml) > 128000 or "<!" in xml or not handle or not package:
@@ -98,11 +162,26 @@ def caption_from_verified_view(xml, handle, package):
         root = ET.fromstring(xml)
     except (ET.ParseError, LookupError, ValueError):
         return ""
+    # A visible descendant under a hidden parent is not an admissible native observation.
+    pending=[root]
+    while pending:
+        parent=pending.pop()
+        for child in list(parent):
+            if child.get("visible-to-user")=="false" or child.get("package",package)!=package:
+                parent.remove(child)
+            else:
+                pending.append(child)
+    if root.get("visible-to-user")=="false" or root.get("package",package)!=package:
+        return ""
     prefix = package + ":id/"
     cards = [n for n in root.iter("node") if n.get("resource-id")==prefix+"row_feed_media_group"]
+    if not cards:
+        return _split_feed_caption(root, handle, prefix)
     if len(cards)!=1 or cards[0].get("visible-to-user")=="false":
         return ""
     nodes = list(cards[0].iter("node"))
+    if any("collab" in n.get("resource-id","").casefold() for n in nodes):
+        return ""
     def text_of(resource):
         return [n.get("text","").strip() for n in nodes
                 if n.get("resource-id")==prefix+resource and n.get("visible-to-user")!="false"]
@@ -111,7 +190,7 @@ def caption_from_verified_view(xml, handle, package):
     if len(authors)!=1 or authors[0].lstrip("@").casefold()!=handle.lstrip("@").casefold() or len(captions)!=1:
         return ""
     caption = captions[0]
-    return caption if 0<len(caption)<=2200 else ""
+    return _complete_caption(caption)
 
 def words(text):
     return tuple(re.findall(r"[^\W_]+", normalize("NFKC", text).casefold()))
@@ -243,12 +322,17 @@ def select_committed_open_preview(receipt, scope, xml, handle, package, deadline
                                    fresh_ack_id=response["event"], trace=trace)
 
 
-def observe_committed_open_preview(receipt, scope, xml, handle, package, deadline):
+def observe_committed_open_preview(receipt, scope, xml, handle, package, deadline, *, on_selected=None):
     trace = {}
     started = time.monotonic_ns()
-    reason, _ = select_committed_open_preview(receipt, scope, xml, handle, package, deadline, trace=trace)
+    reason, wording = select_committed_open_preview(receipt, scope, xml, handle, package, deadline, trace=trace)
     trace.setdefault("reason", reason)
     trace["elapsed_ms"] = round((time.monotonic_ns() - started) / 1_000_000, 3)
+    unbound = reason in {"skip_binding", "skip_like_ack_unavailable", "skip_like_ack_mismatch", "skip_first_post_unproven"}
+    caption = "" if unbound else caption_from_verified_view(xml, handle, package)
+    trace["open"] = {**open_context(caption), "at_ms": time.time_ns() // 1_000_000}
+    if on_selected is not None and reason == "selected_preview" and wording:
+        trace["execution"] = on_selected(wording, trace)
     return reason, trace
 
 
@@ -309,10 +393,12 @@ def post_first_observation(opened, binding, handle, package, *, verified_view, a
         return None if already else {"scope": scope, "post": "", "reason": "skip_first_post_unproven"}
     post = hashlib.sha256(":".join((intent["one_shot_nonce"], intent["fingerprint"],
                                     viewer["proof_hash"])).encode()).hexdigest()
-    if already:
-        return {"scope": scope, "post": post, "reason": "skip_already_liked"}
     caption = caption_from_verified_view(xml, handle, package)
-    return {"scope": scope, "post": post, **({"caption": caption} if caption else {"reason": "skip_context_unavailable"})}
+    reason = "skip_already_liked" if already else (
+        "skip_follow_not_persisted_at_open" if caption else "skip_context_unavailable"
+    )
+    return {"scope": scope, "post": post, "reason": reason,
+            "open": {**open_context(caption), "at_ms": time.time_ns() // 1_000_000}}
 
 
 def post_first_work(binding, follow, observation, like):
@@ -353,33 +439,20 @@ def post_first_work(binding, follow, observation, like):
 
 def post_first_stage_proof(work, observation, lease):
     state = observation.get("reason", "fresh")
+    if state == "skip_follow_not_persisted_at_open":
+        state = "fresh"
     message = f"{lease}:{work['account_id']}:{work['run_id']}:{work['action_id']}"
     return {"ct": work["source_target_id"], "lease": hashlib.sha256(message.encode()).hexdigest(),
             "follow": work["action_id"], "visual": observation["scope"]["action_id"],
             "session": work["business_session_id"], "attempt": str(work["attempt_id"]),
-            "post": observation["post"], "observation": state}
+            "post": observation["post"], "observation": state,
+            **({"open_digest": open_digest(observation["post"], observation["reason"], observation["open"])}
+               if "open" in observation else {})}
 
 
-def _post_first_selection_trace(params, caption, call_rpc, stop_requested):
-    if not caption:
-        return {"reason": "skip_context_unavailable"}
-    scope = {name: params["p_" + name] for name in ("account", "request", "run", "action", "ct")}
-    data = call_rpc("ai_comment_post_first_preview_v1", params, timeout_seconds=1.0)
-    if stop_requested():
-        return None
-    if data is None:
-        return {"reason": "skip_like_ack_unavailable"}
-    if isinstance(data, dict) and data.get("reason") == "skip_empty_bank" and all(
-            data.get(k) == v for k, v in scope.items()) and valid_ack_id(data.get("like_event_id")):
-        return {"reason": "skip_empty_bank"}
-    started = time.monotonic()
-    ready = Future()
-    ready.set_result(data)
-    trace = {}
-    reason, _ = select_preview(ready, scope, caption, started + 0.002, trace=trace)
-    trace.setdefault("reason", reason)
-    trace["elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
-    return trace
+def open_digest(post, reason, observation):
+    parts = (post, reason, observation["context"], observation["signal"] or "", str(observation["at_ms"]))
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
 def submit_selection_trace(binding, trace, worker, lease, *, stop_requested, post_first=None):
@@ -402,14 +475,12 @@ def submit_selection_trace(binding, trace, worker, lease, *, stop_requested, pos
                 return
             from supabase_client import call_rpc_once
 
-            result = trace
-            if post_first:
-                result = (
-                    {"reason": post_first["reason"]} if "reason" in post_first
-                    else _post_first_selection_trace(params, post_first.get("caption"), call_rpc_once, stop_requested)
-                )
-            if result and not stop_requested():
-                call_rpc_once("record_ai_comment_selection_v1", {**params, **{
+            result = post_first or trace
+            if result and result.get("reason") and not stop_requested():
+                observation = result.get("open")
+                rpc = "record_ai_comment_open_selection_v1" if observation else "record_ai_comment_selection_v1"
+                extra = {"p_open": observation} if observation else {}
+                call_rpc_once(rpc, {**params, **extra, **{
                     "p_" + key: result.get(key) for key in (
                         "reason", "language", "elapsed_ms", "like_event", "bank_revision", "bank_index", "client", "company",
                     )
