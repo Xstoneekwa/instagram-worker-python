@@ -137,6 +137,8 @@ def execute_on_open_post(ui, admission, work, text, stopped):
         if possible is None:
             return leave("skip_witness")
         possible_requested = True
+        if stopped():
+            return "hold_possible"
         ui.enter_draft(text)
         state = ui.read_sheet(work)
         if possible.done() and possible.result() is False and not stopped():
@@ -225,8 +227,10 @@ class AttemptAuthority:
         self.token = None
 
     def call(self, mode, token=None):
-        return self.rpc("ai_comment_open_attempt_v1", dict(self.params, p_mode=mode,p_token=token),
-                        timeout_seconds=1.0)
+        args = dict(self.params, p_claim=self.work["claim"], p_mode=mode, p_token=token)
+        if mode == "reserve":
+            args["p_decision"] = self.work["decision"]
+        return self.rpc("ai_comment_open_attempt_v2", args, timeout_seconds=1.0)
 
     def permitted(self, work):
         if work != self.work:
@@ -533,19 +537,22 @@ class NativeWitness:
 
 
 def run_selected_open(device, scope, decision, wording, *, versions, xml, binding, actor, author, worker, lease,
-                      stopped, rpc, submit=submit_io):
+                      stopped, rpc, submit=submit_io, claim=None):
     """Bridge the existing selection, attested runtime binding and sender-only database role."""
-    if not versions or not binding or not actor or stopped():
+    if not claim or not versions or not binding or not actor or stopped():
         return "skip_closed"
     version={"UI_PROFILE_372":372,"UI_PROFILE_446":446}.get(binding.get("ui_profile"))
     if (version not in versions or binding.get("lease_id")!=lease or not binding.get("package")
             or any(binding.get(k+"_id")!=scope.get(k) for k in ("account","run","request"))):
         return "skip_closed"
     ref=post_reference(xml,binding["package"],author)
-    if not ref:
+    from hashlib import sha256
+    if (not ref or claim.get("post") != sha256((binding["package"]+"|"+ref).encode()).hexdigest()
+            or any(claim.get(k) != scope[k] for k in ("account","request","run","ct","action"))
+            or claim.get("version") != version or claim.get("lease") != lease):
         return "skip_unproven_post"
-    from ai_comment_premium import stage_key
-    work=dict(scope,package=binding["package"],version=version,post=ref,actor=actor,worker=worker,
+    from ai_comment_premium import stage_key, visit_decision_payload
+    work=dict(scope,claim=dict(claim),decision=visit_decision_payload(decision),package=binding["package"],version=version,post=ref,actor=actor,worker=worker,
               lease=lease,client=decision["client"],company=decision["company"],revision=decision["bank_revision"],
               event=decision["like_event"],stage=stage_key(scope["action"]),text=wording)
     authority=AttemptAuthority(rpc,work,wording)

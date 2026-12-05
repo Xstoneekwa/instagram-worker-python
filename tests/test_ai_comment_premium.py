@@ -120,12 +120,12 @@ class PreviewTests(unittest.TestCase):
         nav=existing.nav
         original=nav.run_post_follow_post_likes_phase
         observed=[]
-        def run(enabled, expected):
+        def run(enabled, receipt_ready):
             def read(facts, binding):
                 self.assertTrue(facts["fresh_like_verified"])
                 scope=dict(account=binding["account_id"],request=binding["request_id"],run=binding["run_id"],
                            action=binding["action_id"],ct=binding["source_target_id"])
-                if expected != "selected_preview":
+                if not receipt_ready:
                     return scope, Future()
                 committed = Future()
                 committed.set_result({"event":ACK, "preview":ready(scope).result()})
@@ -133,6 +133,8 @@ class PreviewTests(unittest.TestCase):
             def phase(device,**kwargs):
                 if enabled:
                     kwargs["open_like_ack"] = lambda facts: read(facts, kwargs["expected_stage_binding"])
+                sender = mock.Mock(side_effect=AssertionError("V1 cannot send"))
+                kwargs["comment_execution"] = sender
                 def leave(device, **options):
                     if options.get("before_post_back"):
                         options["before_post_back"]()
@@ -147,7 +149,8 @@ class PreviewTests(unittest.TestCase):
                 verify=nav.visual_verify_post_liked.return_value
                 verify["comment_verified_xml"]=fixture()
                 out=original(device,**kwargs)
-                self.assertEqual(out.get("ai_comment_preview"),expected)
+                self.assertEqual(out.get("ai_comment_preview"), "skip_follow60_v1_fallback" if enabled else None)
+                sender.assert_not_called()
                 self.assertEqual(out["fresh_like_verified"],True)
                 self.assertEqual(nav.visual_verify_post_liked.call_args.kwargs.get("collect_comment_caption",False),enabled)
                 self.assertGreater(nav.visual_return_to_profile_from_post.call_count, 0)
@@ -159,9 +162,9 @@ class PreviewTests(unittest.TestCase):
                 result=unittest.TestResult()
                 case.run(result)
                 self.assertTrue(result.wasSuccessful(),result.errors+result.failures)
-        run(False,None)
-        run(True,"selected_preview")
-        run(True,"skip_like_ack_unavailable")
+        run(False, False)
+        run(True, True)
+        run(True, False)
         self.assertEqual(observed[0],observed[1])
         self.assertEqual(observed[0],observed[2])
 

@@ -70,7 +70,7 @@ class TraceTest(unittest.TestCase):
                     self.assertFalse(got["post"])
                 else:
                     self.assertNotIn("caption", got)
-                    self.assertEqual(got["reason"], "skip_follow_not_persisted_at_open")
+                    self.assertEqual(got["reason"], "skip_like_ack_unavailable")
                     self.assertEqual(got["open"]["signal"], "fr")
                     self.assertEqual(len(got["post"]),64)
                     self.assertEqual(premium.post_first_observation(opened,binding,"cand",PACKAGE,
@@ -121,7 +121,7 @@ class TraceTest(unittest.TestCase):
                         rpc.assert_called_once()
                         name, body = rpc.call_args.args
                         self.assertEqual(name, "record_ai_comment_open_selection_v1")
-                        self.assertEqual(body["p_reason"], "skip_follow_not_persisted_at_open")
+                        self.assertEqual(body["p_reason"], "skip_like_ack_unavailable")
                         self.assertEqual(body["p_open"], observation["open"])
                         self.assertNotIn("paillage", repr(body))
                         self.assertIsNone(body["p_bank_index"])

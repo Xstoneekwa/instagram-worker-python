@@ -341,6 +341,31 @@ _INTENT_FIELDS = ("account_id", "request_id", "run_id", "action_id", "business_s
 _STAGE_FIELDS = (*_INTENT_FIELDS, "source_target_id", "candidate_username")
 
 
+def fallback_work(binding, follow):
+    """Join V1 collection to the parent's persisted work. This supplies no publication capability."""
+    from follow_persistence_intent import MUTATION_INTENT_SCHEMA
+    from follow_persistence_rpc import deterministic_action_id
+    if not isinstance(binding, dict) or not isinstance(follow, dict):
+        return None
+    fields = ("account_id", "run_id", "request_id", "business_session_id", "worker_sha",
+              "source_target_id", "candidate_username")
+    if (any(not binding.get(k) or follow.get(k) != binding[k] for k in fields)
+            or not binding.get("attempt_id") or str(binding["attempt_id"]) != str(follow.get("attempt_id"))
+            or follow.get("receipt_schema") != MUTATION_INTENT_SCHEMA or follow.get("action_type") != "follow"):
+        return None
+    action = deterministic_action_id(binding["account_id"], binding["run_id"], binding["candidate_username"])
+    if action != follow.get("action_id") or action != follow.get("idempotency_key"):
+        return None
+    return dict(binding, action_id=action)
+
+
+def fallback_open_trace(xml, handle, package, first_proven):
+    """A V1 selection can contribute an attributed context, with no right to send."""
+    caption = caption_from_verified_view(xml, handle, package) if first_proven else ""
+    return {"reason": "skip_follow60_v1_fallback",
+            "open": {**open_context(caption), "at_ms": time.time_ns() // 1_000_000}}
+
+
 def post_first_observation(opened, binding, handle, package, *, verified_view, already=False, xml="", tap_context=None):
     """Observe the already opened SAFE cell. Its producer uses one-based absolute indices."""
     scope = {k: binding.get(k) for k in _STAGE_FIELDS}
@@ -395,10 +420,123 @@ def post_first_observation(opened, binding, handle, package, *, verified_view, a
                                     viewer["proof_hash"])).encode()).hexdigest()
     caption = caption_from_verified_view(xml, handle, package)
     reason = "skip_already_liked" if already else (
-        "skip_follow_not_persisted_at_open" if caption else "skip_context_unavailable"
+        "skip_like_ack_unavailable" if caption else "skip_context_unavailable"
     )
     return {"scope": scope, "post": post, "reason": reason,
             "open": {**open_context(caption), "at_ms": time.time_ns() // 1_000_000}}
+
+
+def v2_visit(binding, ordering, lease, package, version):
+    """Tie the two producer identities to the admitted, still deferred Follow."""
+    from follow_persistence_rpc import deterministic_action_id
+
+    stable = ordering.get("stable_proof") or {}
+    intent = ordering.get("deferred_follow") or {}
+    shared = ("account_id", "request_id", "run_id", "action_id", "worker_sha",
+              "candidate_username", "control_id")
+    if (version not in (372, 446) or not valid_ack_id(lease) or not package
+            or any(not binding.get(k) or stable.get(k) != binding[k] or intent.get(k) != binding[k] for k in shared)
+            or stable.get("binding_kind") != "mainline" or stable.get("business_session_id") != binding["business_session_id"]
+            or stable.get("attempt_id") != binding["attempt_id"] or stable.get("target_id") != binding["source_target_id"]
+            or stable.get("candidate_identity_exact") is not True or stable.get("private_detected") is not False
+            or stable.get("direct_grid_safe") is not True or stable.get("follow_budget_reserved") is not True
+            or stable.get("filter_verdict") != "v1_filter_gate_passed"
+            or stable.get("eligibility_verdict") != "v1_eligibility_gate_passed"
+            or intent.get("follow_budget_reserved") is not True or intent.get("initial_cta_identity") != "follow"
+            or intent.get("pre_post_bounds_invalidated") is not True
+            or not re.fullmatch(r"[0-9a-f]{64}", str(stable.get("proof_hash", "")))
+            or intent.get("stable_proof_hash") != stable["proof_hash"]
+            or not re.fullmatch(r"[0-9a-f]{32}", str(intent.get("intent_nonce", "")))):
+        return None
+    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+    return {"account": binding["account_id"], "request": binding["request_id"], "run": binding["run_id"],
+            "ct": binding["source_target_id"], "lease": lease, "session": binding["business_session_id"],
+            "attempt": binding["attempt_id"], "version": version, "package": package,
+            "action": deterministic_action_id(binding["account_id"], binding["run_id"], binding["candidate_username"]),
+            "visual": digest(binding["action_id"]), "stable": stable["proof_hash"],
+            "visit": digest(stable["proof_hash"] + "|" + intent["intent_nonce"])}
+
+
+def begin_v2_like_read(visit, seen, xml, handle, package, pre, verification, worker):
+    """Read the independently committed observation once, without adding a wait to navigation."""
+    from ai_comment_physical import post_reference, submit_io
+    import supabase_client
+
+    if (not visit or not seen.get("post") or seen.get("reason") != "skip_like_ack_unavailable"
+            or pre.get("already_liked") is not False or pre.get("semantic_like_state") != "like"
+            or verification.get("liked_verified") is not True or not verification.get("verification_method")):
+        return None
+    post = post_reference(xml, package, handle)
+    if not post:
+        return None
+    claim = dict(visit, post=hashlib.sha256((package + "|" + post).encode()).hexdigest())
+    future = submit_io(lambda: supabase_client.call_rpc_once("ai_comment_open_like_v2",
+                       {"p_worker": worker, "p_claim": claim}, timeout_seconds=1))
+    return claim, future
+
+
+def decide_v2_open(pending, seen, xml, handle, package, deadline, execute=None):
+    """Keep contribution evidence even when the Like acknowledgement is late."""
+    if pending is None:
+        return None
+    claim, future = pending
+    if future is None or not future.done():
+        return None
+    try:
+        response = future.result()
+    except Exception:
+        return None
+    if not isinstance(response, dict) or response.get("claim") != claim:
+        return None
+    scope = {k: claim[k] for k in ("account", "request", "run", "ct", "action")}
+    preview = response.get("preview")
+    if (not isinstance(preview, dict) or not valid_ack_id(response.get("event"))
+            or preview.get("like_event_id") != response["event"]
+            or preview.get("like_stage_key") != stage_key(claim["action"])
+            or any(preview.get(k) != value for k, value in scope.items())):
+        return None
+    exhausted = time.monotonic() >= deadline
+    if exhausted or preview.get("quota_reached") is True:
+        seen["reason"] = "skip_budget" if exhausted else "skip_quota"
+        seen["open"] = dict(seen["open"], at_ms=time.time_ns() // 1_000_000)
+        return None
+    reason, detail = observe_committed_open_preview(future, scope, xml, handle, package, deadline)
+    if reason in ("skip_binding", "skip_like_ack_mismatch", "skip_like_ack_unavailable"):
+        return None
+    # The context belongs to the observation at the native tap, including on a SKIP.
+    detail["open"] = dict(seen["open"], at_ms=time.time_ns() // 1_000_000)
+    seen.update(detail)
+    if reason == "selected_preview" and execute is not None:
+        preview = response["preview"]
+        versions = preview.get("publication_versions") or []
+        if claim["version"] in versions:
+            entry = preview["entries"][detail["bank_index"]]
+            return execute(scope, detail, entry["text"], versions, xml, handle, claim)
+    return None
+
+
+def visit_decision_payload(observation):
+    fields = ("reason", "open", "language", "bank_revision", "bank_index", "client", "company", "like_event", "elapsed_ms")
+    return {k: observation[k] for k in fields if k in observation}
+
+
+def persist_v2_decision(pending, observation, worker):
+    from ai_comment_physical import submit_io
+    from supabase_client import call_rpc_once
+
+    claim, future = pending
+    if observation.get("reason") != "skip_like_ack_unavailable":
+        if not future or not future.done():
+            return
+        try:
+            response = future.result()
+        except Exception:
+            return
+        if not isinstance(response, dict) or response.get("claim") != claim:
+            return
+    decision = visit_decision_payload(observation)
+    submit_io(lambda: call_rpc_once("record_ai_comment_visit_decision_v2",
+              {"p_claim": claim, "p_worker": worker, "p_decision": decision}, timeout_seconds=1))
 
 
 def post_first_work(binding, follow, observation, like):
@@ -439,7 +577,7 @@ def post_first_work(binding, follow, observation, like):
 
 def post_first_stage_proof(work, observation, lease):
     state = observation.get("reason", "fresh")
-    if state == "skip_follow_not_persisted_at_open":
+    if observation.get("post") and state not in {"skip_already_liked", "skip_context_unavailable"}:
         state = "fresh"
     message = f"{lease}:{work['account_id']}:{work['run_id']}:{work['action_id']}"
     return {"ct": work["source_target_id"], "lease": hashlib.sha256(message.encode()).hexdigest(),

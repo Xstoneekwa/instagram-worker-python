@@ -59088,6 +59088,7 @@ def run_post_follow_post_likes_phase(
     open_like_ack: Callable[[dict[str, Any]], Any] | None = None,
     comment_execution=None,
     observe_post_first_comment: Callable[[dict[str, Any]], None] | None = None,
+    comment_v2_visit=None,
 ) -> dict[str, Any]:
     """
     Post-follow: like recent post(s) on the open candidate profile (V1: single post).
@@ -63814,67 +63815,54 @@ def run_post_follow_post_likes_phase(
                 if observe_post_first and post_idx == 0 and not device_action_latch.stop_requested():
                     from ai_comment_premium import post_first_observation
 
+                    caption_xml = ver.pop("comment_verified_xml", "") or post_open_audit.get("snapshot_xml") or ""
                     seen = post_first_observation(
                         open_out, authoritative_binding, cand, pkg,
                         verified_view=target_count == 1 and post_identity_confirmed and like_out.get("real_tap_sent") is True,
-                        tap_context=like_out.get("post_tap_verification_context"),
-                        xml=ver.pop("comment_verified_xml", "") or post_open_audit.get("snapshot_xml") or "",
+                        tap_context=like_out.get("post_tap_verification_context"), xml=caption_xml,
                     )
                     if seen:
                         out["ai_comment_observed_post"] = seen["post"]
                         observe_post_first_comment(seen)
-                if comment_preview_enabled and post_idx == 0:
-                    from ai_comment_premium import first_cell, observe_committed_open_preview
+                        if comment_v2_visit and seen["reason"] == "skip_like_ack_unavailable":
+                            from ai_comment_premium import begin_v2_like_read, decide_v2_open
 
-                    caption_xml = ver.pop("comment_verified_xml", "")
-                    out["ai_comment_preview"] = "skip_first_post_unproven"
-                    out["ai_comment_trace"] = {"reason": "skip_first_post_unproven"}
-                    if (target_count == 1 and caption_xml and like_out.get("real_tap_sent") is True
-                            and post_identity_confirmed and not device_action_latch.stop_requested()
-                            and first_cell(open_out, authoritative_binding, cand, pkg,
-                                           tap_context=like_out.get("post_tap_verification_context"))):
-                        out["ai_comment_preview"] = "skip_like_ack_unavailable"
-                        out["ai_comment_trace"] = {"reason": "skip_like_ack_unavailable"}
-                        try:
-                            ack = open_like_ack({
-                                "liked_count": 1, "real_tap_sent": True, "fresh_like_verified": True,
-                                "like_action_state": "LIKE_ACTION_PERFORMED_NOW", "post_like_mode": "profile_grid_single_v1",
-                            })
-                        except Exception:
-                            ack = None
-
-                        if ack is not None:
-                            def before_post_back():
-                                execution_admitted = False
-                                try:
+                            visit, worker = comment_v2_visit
+                            pending = begin_v2_like_read(visit, seen, caption_xml, cand, pkg, al_pre, ver, worker)
+                            if pending:
+                                def before_post_back():
                                     if device_action_latch.stop_requested():
-                                        return
-                                    scope, future = ack
-                                    deadline = time.monotonic() + min(0.002, budget_s - (time.perf_counter() - t_all))
-                                    optional = {}
-                                    if comment_execution is not None:
-                                        def on_selected(wording, decision):
-                                            nonlocal execution_admitted
-                                            preview = (future.result() or {}).get("preview") or {}
-                                            versions = preview.get("publication_versions")
-                                            if not isinstance(versions, list) or not versions:
-                                                return "skip_closed"
-                                            execution_admitted = True
-                                            return comment_execution(scope, decision, wording, versions, caption_xml, cand)
-                                        optional["on_selected"] = on_selected
-                                    reason, trace = observe_committed_open_preview(
-                                        future, scope, caption_xml, cand, pkg, deadline, **optional
-                                    )
-                                    out["ai_comment_preview"] = reason
-                                    out["ai_comment_trace"] = trace
-                                    if str(trace.get("execution", "")).startswith("hold_"):
+                                        return False
+                                    remaining = budget_s - (time.perf_counter() - t_all)
+                                    deadline = time.monotonic() + min(0.002, remaining)
+                                    try:
+                                        result = decide_v2_open(pending, seen, caption_xml, cand, pkg, deadline, comment_execution)
+                                    except Exception:
+                                        result = "hold_execution_unverified"
+                                    from ai_comment_premium import persist_v2_decision
+                                    persist_v2_decision(pending, seen, worker)
+                                    seen["execution_hold"] = str(result).startswith("hold_")
+                                    observe_post_first_comment(seen)
+                                    if str(result).startswith("hold_"):
                                         device_action_latch.request_stop(reason="ai_comment_progression_held")
                                         return False
-                                except Exception:
-                                    if execution_admitted:
-                                        device_action_latch.request_stop(reason="ai_comment_execution_unverified")
-                                        return False
-                                    out["ai_comment_preview"] = "skip_like_ack_unavailable"
+                if comment_preview_enabled and post_idx == 0:
+                    from ai_comment_premium import fallback_open_trace, first_cell
+
+                    caption_xml = ver.pop("comment_verified_xml", "") or post_open_audit.get("snapshot_xml") or ""
+                    attributed = target_count == 1 and post_identity_confirmed and first_cell(
+                        open_out, authoritative_binding, cand, pkg,
+                        tap_context=like_out.get("post_tap_verification_context"),
+                    )
+                    if attributed and not device_action_latch.stop_requested():
+                        # Existing V1 Like lineage supplies the contribution proof.
+                        try:
+                            open_like_ack({"liked_count": 1, "real_tap_sent": True, "fresh_like_verified": True,
+                                           "like_action_state": "LIKE_ACTION_PERFORMED_NOW", "post_like_mode": "profile_grid_single_v1"})
+                        except Exception:
+                            attributed = False
+                    out["ai_comment_preview"] = "skip_follow60_v1_fallback"
+                    out["ai_comment_trace"] = fallback_open_trace(caption_xml, cand, pkg, attributed)
                 log(
                     "info",
                     "post_follow_post_like_verify_success",

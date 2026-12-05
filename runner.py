@@ -12524,6 +12524,7 @@ def _follow60_ordering_v2_prepare_candidate(
     private_probe_payload: dict[str, Any] | None,
     session_likes_used: int,
     commercial_policy_revision: str | None,
+    comment_actor: str = "",
     required_post_follow_mute: bool = False,
     enforce_current_like_evidence: bool = False,
     event_recorder: Callable[..., dict[str, Any]] | None = None,
@@ -12789,28 +12790,69 @@ def _follow60_ordering_v2_prepare_candidate(
         }
 
         def _post_like_engine(ordering_context: dict[str, Any]) -> dict[str, Any]:
-            out = run_post_follow_post_likes_phase(
-                d,
-                pkg=pkg,
-                source_profile_username=source_profile_username,
-                follower_username=str(candidate_username or ""),
-                visual_candidate_id=str(action_id or ""),
-                follow_success_verified=False,
-                follow_state_after="",
-                skipped_tap=False,
-                session_likes_used=int(session_likes_used or 0),
-                account_id=str(account_id or "") or None,
-                bound_commercial_policy_revision=commercial_policy_revision,
-                run_id=str(run_id or "") or None,
-                candidate_profile_context={
-                    "package": str(pkg or ""),
-                    "activity": str(dict(mono_capture or {}).get("activity") or ""),
-                },
-                expected_stage_binding=stage_binding,
-                ordering_v2_post_first_context=dict(ordering_context),
-                **({"observe_post_first_comment": _post_first_comment.update}
-                   if os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1" else {}),
-            )
+            comment_args = {}
+            registration = None
+            if _mainline_mode and os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1":
+                import instagram_ui_profile_v1
+                from ai_comment_premium import v2_visit
+                from ai_comment_physical import run_selected_open, submit_io
+
+                ui_binding = instagram_ui_profile_v1.snapshot() or {}
+                worker = _run_control_dispatcher_worker_id()
+                version = {"UI_PROFILE_372": 372, "UI_PROFILE_446": 446}.get(ui_binding.get("ui_profile"))
+                try:
+                    lease = _device_lock_token_for_initial_gate(account_id, request_id, worker)
+                except PreDeviceGateRejected:
+                    lease = None
+                visit = v2_visit(stage_binding, ordering_context, lease, pkg, version)
+                if (visit and comment_actor and ui_binding.get("package") == pkg and ui_binding.get("lease_id") == lease
+                        and all(ui_binding.get(k) == stage_binding[k] for k in ("account_id", "request_id", "run_id", "attempt_id"))
+                        and ui_binding.get("root_business_session_id") == business_session_id):
+                    # Announce the original visit off-thread. A late witness cannot reopen it.
+                    registration = submit_io(lambda: supabase_client.call_rpc_once("ai_comment_visit_v2",
+                              {"p_worker": worker, "p_claim": visit}, timeout_seconds=1))
+                    def execute_selected(scope, decision, wording, versions, xml, author, claim):
+                        return run_selected_open(
+                            d, scope, decision, wording, versions=versions, xml=xml,
+                            binding=instagram_ui_profile_v1.snapshot(), actor=comment_actor, author=author,
+                            worker=worker, lease=lease, stopped=device_action_latch.stop_requested,
+                            rpc=supabase_client.call_rpc_once, claim=claim,
+                        )
+                    comment_args.update(comment_v2_visit=(visit, worker), comment_execution=execute_selected)
+            try:
+                out = run_post_follow_post_likes_phase(
+                    d,
+                    pkg=pkg,
+                    source_profile_username=source_profile_username,
+                    follower_username=str(candidate_username or ""),
+                    visual_candidate_id=str(action_id or ""),
+                    follow_success_verified=False,
+                    follow_state_after="",
+                    skipped_tap=False,
+                    session_likes_used=int(session_likes_used or 0),
+                    account_id=str(account_id or "") or None,
+                    bound_commercial_policy_revision=commercial_policy_revision,
+                    run_id=str(run_id or "") or None,
+                    candidate_profile_context={
+                        "package": str(pkg or ""),
+                        "activity": str(dict(mono_capture or {}).get("activity") or ""),
+                    },
+                    expected_stage_binding=stage_binding,
+                    ordering_v2_post_first_context=dict(ordering_context),
+                    **comment_args,
+                    **({"observe_post_first_comment": _post_first_comment.update}
+                       if os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1" else {}),
+                )
+            finally:
+                if registration is not None:
+                    def close_registered(done):
+                        try:
+                            if done.result() is True:
+                                submit_io(lambda: supabase_client.call_rpc_once("ai_comment_close_visit_v2",
+                                          {"p_worker": worker, "p_claim": visit}, timeout_seconds=1))
+                        except Exception:
+                            pass
+                    registration.add_done_callback(close_registered)
             if (
                 out.get("post_opened") is True
                 and out.get("ok") is True
@@ -12824,6 +12866,10 @@ def _follow60_ordering_v2_prepare_candidate(
         result["timings_ms"]["post_v5_like_back_ms"] = round(
             (time.perf_counter() - _ordering_v2_post_t0) * 1000.0, 2
         )
+        if executed.get("skipped_reason") == "ai_comment_progression_held" or (
+                _post_first_comment.get("execution_hold") is True):
+            result.update(abort_candidate=True, reason="ai_comment_progression_held", ledger=store, plan=plan)
+            return result
         if executed.get("ok") is not True:
             if plan.may_fallback_to_v1:
                 log(
@@ -13079,7 +13125,16 @@ def _flush_startup_follow60_outbox(binding, resume_policy):
     try:
         lease = _device_lock_token_for_initial_gate(*args)
     except PreDeviceGateRejected:
-        # The existing replay stays authoritative for unmarked groups.
+        lease = None
+    # The startup gate runs before UI. An unresolved V2 gesture remains a hold
+    # across a change of worker, lease or business day, even after permissions close.
+    ready = supabase_client.call_rpc_once("ai_comment_progression_ready_v2", {
+        "p_account": binding["account_id"], "p_request": binding["request_id"],
+        "p_run": binding["run_id"], "p_worker": worker, "p_lease": lease,
+    }, timeout_seconds=1.0)
+    if ready is not True:
+        return {"ok": False, "reason": "ai_comment_progression_unverified"}
+    if lease is None:
         return post_follow_stage_outbox.flush_pending(active_binding=binding)
     policy = resume_policy or {}
     source_request = policy.get("source_request_id") or policy.get("parent_request_id")
@@ -22689,6 +22744,7 @@ def _run_followers_list_engine_session(
                                     False,
                                 )
                             ),
+                            comment_actor=_verified_current_account_key,
                             enforce_current_like_evidence=True,
                             event_recorder=(
                                 supabase_client.record_follow60_ordering_v2_behavioral_event_v1
@@ -22732,6 +22788,8 @@ def _run_followers_list_engine_session(
                         reason="follow60_ordering_v2_barrier_reached"
                     )
                     return 0
+                if _ordering_v2.get("reason") == "ai_comment_progression_held":
+                    return 96
                 if _ordering_v2.get("abort_candidate") is True:
                     _RUNTIME_SEEN_FOLLOWER_USERNAMES.add(fkey)
                     _RUNTIME_SKIPPED_USERNAMES.add(fkey)
@@ -24537,6 +24595,13 @@ def _run_followers_list_engine_session(
                         {**_pf_expected_stage_binding, "source_target_id": _pf_source_target_id or str(target_id or "")},
                         _follow_persistence_ctx or {}, _post_first_comment, _ordering_v2.get("precompleted_like_result") or {},
                     )
+                elif (_pf_expected_stage_binding and not _ordering_v2.get("selected") and _follow_persist_ok is True
+                      and os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1"):
+                    from ai_comment_premium import fallback_work
+                    _comment_work = fallback_work(
+                        dict(_pf_expected_stage_binding, source_target_id=_pf_source_target_id or str(target_id or "")),
+                        _follow_persistence_ctx,
+                    )
                 if (
                     os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1"
                     and _comment_work and _pf_follow_ok and not (follow_out or {}).get("skipped_tap")
@@ -24559,21 +24624,8 @@ def _run_followers_list_engine_session(
                         )
                     elif _comment_lease:
                         _ai_comment_kwargs["open_like_ack"] = lambda facts: begin_open_like(
-                            _pf_expected_stage_binding, source_profile_username, _comment_worker, _comment_lease, facts,
+                            _comment_work, source_profile_username, _comment_worker, _comment_lease, facts,
                         )
-                        def execute_selected_comment(scope, decision, wording, versions, xml, author):
-                            import instagram_ui_profile_v1
-                            from ai_comment_physical import run_selected_open
-                            binding = instagram_ui_profile_v1.snapshot()
-                            if not binding or binding.get("package") != pkg:
-                                return "skip_closed"
-                            return run_selected_open(
-                                d, scope, decision, wording, versions=versions, xml=xml, binding=binding,
-                                actor=_verified_current_account_key, author=author, worker=_comment_worker,
-                                lease=_comment_lease, stopped=device_action_latch.stop_requested,
-                                rpc=supabase_client.call_rpc_once,
-                            )
-                        _ai_comment_kwargs["comment_execution"] = execute_selected_comment
                 _pf = run_visual_candidate_post_follow_phase(
                     d,
                     pkg=pkg,

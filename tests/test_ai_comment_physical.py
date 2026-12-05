@@ -47,6 +47,7 @@ class SimulatedPhone:
         self.draft=""
         self.rows=[]
         self.gestures=0
+        self.liked=False
         self.backs=0
 
     def at_verified_post(self,work):
@@ -119,6 +120,8 @@ class FixtureAndroidDevice:
         add(header,"row_feed_photo_profile_name",self.author)
         add(media,"zoomable_view_container",**{"content-desc":"https://www.instagram.com/"+phone.post+"/"})
         add(footer,"row_feed_caption",self.caption)
+        add(footer,"row_feed_button_like",enabled="true",selected=str(phone.liked).lower(),
+            **{"content-desc":"Unlike" if phone.liked else "Like"})
         add(footer,"row_feed_button_comment",clickable="true",enabled="true",
             **{"content-desc":str(len(phone.rows))+" comments"})
         if phone.sheet:
@@ -171,6 +174,42 @@ class FixtureAndroidDevice:
 
 
 class PhysicalTest(TestCase):
+    def test_relative_observation_remains_diagnostic(self):
+        from datetime import timedelta
+        from ai_comment_witness import observed_change
+        scope=dict(actor=ACTOR,package=PKG,version=446,post="test-post",run="test-run",lease="test-lease",visit="test-visit",text=TEXT)
+        possible=datetime(2026,12,5,12,tzinfo=timezone.utc)
+        initial=dict(scope,fresh=True,complete=True,surface="comments",reply_mode=False,rows=(),observed=possible-timedelta(seconds=2))
+        own=dict(id="test:native-comment",author=ACTOR,text=TEXT)
+        final=dict(initial,rows=(own,),observed=possible+timedelta(seconds=1))
+        def classify(a=initial,b=final,exclusive=True,time=possible):
+            return observed_change(a,b,scope,time,exclusive_continuity=exclusive)
+        self.assertEqual(classify(),"observed_change_pending_owner")
+        self.assertEqual(classify(exclusive=False),"possible")
+        for altered in (dict(final,post="other"),dict(final,lease="other"),dict(final,fresh=False),
+                        dict(final,rows=(own,own)),dict(final,complete=False),dict(final,reply_mode=True),
+                        dict(final,rows=({**own,"id":""},)),dict(final,rows=({**own,"text":"old"},))):
+            self.assertEqual(classify(b=altered),"possible")
+        self.assertEqual(classify(a=dict(initial,rows=(own,))),"possible")
+        midnight=datetime(2026,12,5,22,tzinfo=timezone.utc)
+        self.assertEqual(classify(b=dict(final,observed=midnight),time=midnight-timedelta(seconds=1)),"possible")
+
+    def test_native_like_reader_rejects_crossed_and_ambiguous_surfaces(self):
+        from ai_comment_witness import native_like
+        for version in (372,446):
+            phone=SimulatedPhone(version)
+            phone.post="p/fixture"
+            d=FixtureAndroidDevice(phone,"cand","Le sol du jardin")
+            for liked in (False,True):
+                phone.liked=liked
+                xml=d.dump_hierarchy()
+                self.assertEqual(native_like(xml,PKG,"cand"),("p/fixture",liked))
+                self.assertIsNone(native_like(xml,PKG,"neighbour"))
+                self.assertIsNone(native_like(xml.replace("row_feed_button_like","foreign"),PKG,"cand"))
+                self.assertIsNone(native_like(xml.replace('enabled="true"','enabled="false"'),PKG,"cand"))
+            phone.sheet=True
+            self.assertIsNone(native_like(d.dump_hierarchy(),PKG,"cand"))
+
     def test_manual_surface_variants_remain_distinct(self):
         for version in (372,446):
             with self.subTest(version=version):
@@ -244,6 +283,25 @@ class PhysicalTest(TestCase):
         self.assertEqual(execute_on_open_post(phone,admission,work,TEXT,lambda:False),"hold_possible")
         possible.set_result(True)
         self.assertEqual((phone.gestures,phone.backs),(0,0))
+
+    def test_stop_before_admission_and_after_possible(self):
+        for version in (372,446):
+            phone=SimulatedPhone(version)
+            work=dict(post=phone.post,actor=ACTOR)
+            stopped=[True]
+            possible=[]
+            def arm(*args):
+                possible.append(True)
+                stopped[0]=True
+                return immediate(lambda:True)
+            admission=SimpleNamespace(enabled_for=lambda w:True,start_reserve=lambda *args:immediate(lambda:"token"),
+                                      start_possible=arm)
+            self.assertEqual(execute_on_open_post(phone,admission,work,TEXT,lambda:stopped[0]),"skip_closed")
+            self.assertFalse(possible)
+            stopped[0]=False
+            self.assertEqual(execute_on_open_post(phone,admission,work,TEXT,lambda:stopped[0]),"hold_possible")
+            self.assertEqual((phone.gestures,phone.backs),(0,0))
+            self.assertFalse(phone.draft)
 
     def test_independent_reader_refuses_ambiguous_or_mismatched_evidence(self):
         phone=SimulatedPhone(446)
