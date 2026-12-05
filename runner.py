@@ -12836,7 +12836,7 @@ def _follow60_ordering_v2_prepare_candidate(
             registration = None
             if _mainline_mode and os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1":
                 import instagram_ui_profile_v1
-                from ai_comment_premium import v2_visit
+                from ai_comment_premium import v2_visit, valid_ack_id
                 from ai_comment_physical import run_selected_open, submit_io
 
                 ui_binding = instagram_ui_profile_v1.snapshot() or {}
@@ -12847,9 +12847,13 @@ def _follow60_ordering_v2_prepare_candidate(
                 except PreDeviceGateRejected:
                     lease = None
                 visit = v2_visit(stage_binding, ordering_context, lease, pkg, version)
+                root = ui_binding.get("root_business_session_id")
                 if (visit and comment_actor and ui_binding.get("package") == pkg and ui_binding.get("lease_id") == lease
                         and all(ui_binding.get(k) == stage_binding[k] for k in ("account_id", "request_id", "run_id", "attempt_id"))
-                        and ui_binding.get("root_business_session_id") == business_session_id):
+                        and valid_ack_id(root)):
+                    # The native reader uses session to find the certified parent work.
+                    # The Scheduler root is carried independently from the UI binding.
+                    visit["root"] = root
                     # Announce the original visit off-thread. A late witness cannot reopen it.
                     registration = submit_io(lambda: supabase_client.call_rpc_once("ai_comment_visit_v2",
                               {"p_worker": worker, "p_claim": visit}, timeout_seconds=1))
@@ -27809,6 +27813,7 @@ def _main_impl() -> int:
     _prepare_instagram_ui_profile(
         dispatch_ctx, device_serial, account_id, run_id, run_request_id,
         args=args, account_session_run=account_session_run,
+        mainline_business_binding=_follow60_business_session_binding,
     )
     _t_device_ready = time.perf_counter()
     d = _startup_phone_mutation(_startup_boundary, 'before_device_connect', connect_device, device_serial)
@@ -30407,7 +30412,7 @@ def _resolve_dispatched_instagram_assignment(account_id, run_type):
 
 
 def _prepare_instagram_ui_profile(context, serial, account_id, run_id, request_id,
-                                  *, args, account_session_run):
+                                  *, args, account_session_run, mainline_business_binding=None):
     """Freeze only proved identity; metadata/env projections cannot select a profile."""
     import json
     from auto_restart_device_lock import device_lock_binding_from_request, _load_device_lock
@@ -30544,6 +30549,25 @@ def _prepare_instagram_ui_profile(context, serial, account_id, run_id, request_i
             raise ui.UIProfileStopped("instagram_ui_run_snapshot_unproved")
         performance = dict(row.get("performance_summary") or {})
         performance = ui.carry_plan(performance, binding.to_dict())
+        write_performance = performance
+        if (account_session_run and not prior and binding.attempt_id == 1
+                and mainline_business_binding and os.environ.get("AI_COMMENT_PREMIUM_PREVIEW") == "1"):
+            from ai_comment_premium import valid_ack_id
+            from follow60_business_session_binding_v1 import validate_business_session_binding
+
+            social, _ = validate_business_session_binding(
+                mainline_business_binding, account_id=account_id, request_id=request_id,
+                run_id=run_id, attempt_id=binding.attempt_id,
+                worker_sha=os.environ.get("WORKER_GIT_SHA", ""),
+                business_session_id=_SESSION_SOCIAL_ID,
+            )
+            if social and valid_ack_id(_SESSION_SOCIAL_ID):
+                write_performance = dict(performance)
+                write_performance.setdefault("ai_comment_visit_binding", {
+                    "account": account_id, "request": request_id, "run": run_id,
+                    "attempt": binding.attempt_id, "lease": binding.lease_id,
+                    "root": binding.root_business_session_id, "session": social["business_session_id"],
+                })
         # Existing JSON column and authenticated transport. Preserve every other
         # summary field and all status/counters; one write, canonical readback.
         stage = 'binding_persist'
@@ -30552,7 +30576,7 @@ def _prepare_instagram_ui_profile(context, serial, account_id, run_id, request_i
             supabase_client._request_json(
                 "PATCH", "ig_runs", query={"id": "eq." + run_id, "account_id": "eq." + account_id,
                                              "updated_at": "eq." + updated, "status": "eq." + row["status"]},
-                body={"performance_summary": performance}, request_timeout=5.0, max_retries=0,
+                body={"performance_summary": write_performance}, request_timeout=5.0, max_retries=0,
             )
         except Exception as exc:
             write_error = exc  # Never retry; exact durable readback can still win.
@@ -30563,8 +30587,15 @@ def _prepare_instagram_ui_profile(context, serial, account_id, run_id, request_i
             if write_error is not None:
                 raise exc from write_error
             raise
+        confirmed_performance = confirmed.get("performance_summary")
+        if write_performance is not performance and "ai_comment_visit_binding" not in performance:
+            # The existing startup contract concerns the UI binding. SQL checks the
+            # optional AI Comment proof on every visit, independently of this readback.
+            if isinstance(confirmed_performance, dict):
+                confirmed_performance = {key: value for key, value in confirmed_performance.items()
+                                         if key != "ai_comment_visit_binding"}
         if (confirmed.get("id") != run_id or confirmed.get("account_id") != account_id
-                or confirmed.get("performance_summary") != performance):
+                or confirmed_performance != performance):
             raise ui.UIProfileStopped("instagram_ui_binding_persistence_unproved") from write_error
         if account_session_run:
             stage = 'resume_binding_persist'
