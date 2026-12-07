@@ -7,6 +7,7 @@ import hashlib
 from uuid import UUID
 import threading
 import time
+from typing import NamedTuple
 import xml.etree.ElementTree as ET
 from unicodedata import normalize
 
@@ -139,6 +140,175 @@ def _complete_caption(text):
     return text
 
 
+_NATIVE_FEED_CLASS = "androidx.recyclerview.widget.RecyclerView"
+_NATIVE_CAPTION_CLASS = "com.instagram.ui.widget.textview.IgTextLayoutView"
+_FEED_RECT = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+_POST_DATE = re.compile(
+    r"(?:\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December)"
+    r"(?: \d{4})?|\d+ (?:seconds?|minutes?|hours?|days?|weeks?) ago)(?:\s*•\s*See translation)?"
+)
+_CAPTION_MORE = re.compile(r"(?:…|\.{3})\s*more$")
+_NATIVE_TAG = re.compile(r"(?<![\w#])#[\w]+")
+_GENERIC_TERMS = frozenset(
+    "about also alors bien bon bonne c ce ces comment comme de des done elle encore et for good great hello ici il ils instagram je just la le les like love mais me merci moi more my nice ok oui photo pl please plus post pour que qui real reel reels salut she so some such super there they toi too top très tu un une very viral voilà vous what when wow you fyp follow followme explore explorepage instagood picoftheday photooftheday tbt trend trending likeforlike likes like4like followforfollow follow4follow beautiful amazing cool content".split()
+) | _FR | _EN
+
+
+class _NativeCaption(NamedTuple):
+    attribution: str
+    completeness: str = "unknown"
+    sufficiency: str = "unassessed"
+    caption: str = ""
+
+
+def _rect(node):
+    match = _FEED_RECT.fullmatch(node.get("bounds", ""))
+    if match:
+        left, top, right, bottom = map(int, match.groups())
+        if left < right and top < bottom:
+            return left, top, right, bottom
+    return None
+
+
+def _within(inner, outer):
+    return bool(inner and outer and outer[0] <= inner[0] < inner[2] <= outer[2]
+                and outer[1] <= inner[1] < inner[3] <= outer[3])
+
+
+def _native_caption_content(text, spans, partial):
+    # The last token touching the expander may be clipped, including a hashtag
+    # whose accessibility label mirrors the visible prefix.
+    caption = text
+    tail = re.search(r"(?:#?\w+(?:[’'\-]\w+)*)$", caption) if partial else None
+    if tail:
+        caption = caption[:tail.start()].rstrip()
+    tags = [match[0] for match in _NATIVE_TAG.finditer(caption)]
+    if any(tag not in spans or (_FR | _EN).intersection(words(tag)) for tag in tags):
+        return "insufficient", ""
+
+    def informative_tag(tag):
+        term = normalize("NFKC", tag[1:]).casefold()
+        return term.isalpha() and len(term) >= 6 and term not in _GENERIC_TERMS
+
+    prose = _NATIVE_TAG.sub("", caption)
+    terms = {term for term in words(prose) if len(term) >= 3 and term.isalpha() and term not in _GENERIC_TERMS}
+    # This is an admission floor. The unchanged selector still requires exact
+    # bank anchors, unambiguous meaning, and an independently supported language.
+    if len(terms) >= 2:
+        return "prose", caption
+    informative_tags = [tag for tag in tags if informative_tag(tag)]
+    if informative_tags and not words(prose):
+        return "hashtag", " ".join(informative_tags)
+    return "insufficient", ""
+
+
+def _read_native_446_caption(feed, handle, prefix):
+    """Read the first contiguous Posts group in the verified 446 hierarchy."""
+    def named(node, resource):
+        return [child for child in node.iter("node") if child.get("resource-id") == prefix + resource]
+
+    if len(feed) < 3:
+        return _NativeCaption("footer_out_of_view")
+    header, media, footer = feed[:3]
+    viewport = _rect(feed)
+    positions = [_rect(cell) for cell in (header, media, footer)]
+    if (not all(_within(pos, viewport) and pos[0::2] == viewport[0::2] for pos in positions)
+            or positions[0][1] != viewport[1]
+            or any(left[3] != right[1] for left, right in zip(positions, positions[1:]))):
+        return _NativeCaption("first_group_unproven")
+    headers = named(header, "row_feed_profile_header")
+    if len(headers) != 1 or named(media, "row_feed_profile_header") or named(footer, "row_feed_profile_header"):
+        return _NativeCaption("first_group_unproven")
+    authors = named(headers[0], "row_feed_photo_profile_name")
+    if (len(authors) != 1 or authors[0].get("text", "").casefold() != handle.casefold()
+            or authors[0].get("content-desc", "").casefold() != handle.casefold()
+            or any("collab" in node.get("resource-id", "").casefold() for node in header.iter("node"))):
+        return _NativeCaption("author_or_collaboration_unproven")
+    media_ids = {node.get("resource-id", "") for node in media.iter("node")}
+    if (not any(prefix + resource in media_ids for resource in
+                ("row_feed_photo_imageview", "carousel_image_media_group", "carousel_video_media_group"))
+            or named(media, "row_feed_view_group_buttons")):
+        return _NativeCaption("media_unproven")
+
+    if not len(footer):
+        return _NativeCaption("caption_not_observed")
+    actions, *body = footer
+    if (actions.get("resource-id") != prefix + "row_feed_view_group_buttons"
+            or len(named(actions, "row_feed_button_like")) != 1
+            or len(named(actions, "row_feed_button_comment")) != 1
+            or any(node.get("resource-id", "").startswith(prefix + "row_comment_") for node in footer.iter("node"))):
+        return _NativeCaption("post_actions_or_comment_ambiguous")
+    if not any(node.get("class") == _NATIVE_CAPTION_CLASS for node in footer.iter("node")):
+        return _NativeCaption("caption_not_observed")
+
+    # Proven footer order: post actions, optional social Like summary, exactly
+    # one standalone text container, post timestamp. An inline comment action,
+    # second text container or cropped date invalidates this attribution.
+    if len(body) == 3:
+        summary, *body = body
+        summary_text = [node for node in summary.iter("node")
+                        if node.get("class") == "android.widget.TextView" and node.get("text")]
+        if (len(summary_text) != 1 or not summary_text[0].get("text", "").startswith("Liked by ")
+                or any(node.get("class") == _NATIVE_CAPTION_CLASS for node in summary.iter("node"))):
+            return _NativeCaption("footer_ambiguous")
+    if len(body) != 2:
+        return _NativeCaption("post_date_or_caption_slot_unproven")
+    wrapper, date = body
+    date_text = date.get("text", "")
+    if (wrapper.get("resource-id") or wrapper.get("class") != "android.view.ViewGroup"
+            or len(wrapper) != 1 or wrapper[0].get("class") != _NATIVE_CAPTION_CLASS
+            or date.get("class") != "android.widget.TextView" or date.get("resource-id")
+            or len(date) or date.get("clickable") != "false" or date.get("content-desc") != date_text
+            or not _POST_DATE.fullmatch(date_text)):
+        return _NativeCaption("post_date_or_caption_slot_unproven")
+    layout = wrapper[0]
+    rect = _rect(layout)
+    ordered = [_rect(node) for node in footer]
+    if (not all(_within(pos, positions[2]) for pos in ordered)
+            or any(left[3] > right[1] for left, right in zip(ordered, ordered[1:]))
+            or not _within(rect, _rect(wrapper))):
+        return _NativeCaption("footer_bounds_unproven")
+
+    # Accessibility sometimes mirrors a clickable span at identical bounds.
+    # Only collapse identical duplicates, never distinct controls.
+    spans = {}
+    for node in layout:
+        label = node.get("content-desc", "")
+        bounds = _rect(node)
+        if (node.get("class") != "android.widget.Button" or node.get("resource-id")
+                or node.get("clickable") != "true" or node.get("enabled") != "true"
+                or len(node) or not label or not _within(bounds, rect)):
+            return _NativeCaption("caption_spans_unproven")
+        spans[label, bounds] = None
+    labels = [label for label, _ in spans]
+    text = layout.get("text", "").strip()
+    if (not labels or labels[0].casefold() != handle.casefold()
+            or not text.casefold().startswith(handle.casefold() + " ") or len(text) > 2200
+            or any(label.casefold() == handle.casefold() for label in labels[1:])):
+        return _NativeCaption("caption_author_unproven")
+    text = text[len(handle):].strip()
+    more = _CAPTION_MORE.search(text)
+    if more and labels[-1] == "more" and labels.count("more") == 1:
+        text = text[:more.start()]
+        # Either one exact clickable caption span or the exact complete set of
+        # clickable hashtags in the visible excerpt must corroborate the body.
+        body_spans = labels[1:-1]
+        tokens = text.split()
+        prose_spans = [span for span in body_spans if not _NATIVE_TAG.fullmatch(span)]
+        if prose_spans != [text.rstrip()] and not (tokens == body_spans and all(_NATIVE_TAG.fullmatch(t) for t in tokens)):
+            return _NativeCaption("caption_spans_unproven", "partial")
+        completeness = "partial"
+    elif ("more" not in labels and text.split() == labels[1:]
+          and labels[1:] and all(_NATIVE_TAG.fullmatch(tag) for tag in labels[1:])):
+        # Exact visible links prove whole tags. A collapsed state elsewhere on
+        # the post remains possible when there is no expander in the snapshot.
+        completeness = "unknown"
+    else:
+        return _NativeCaption("caption_spans_unproven")
+    sufficiency, caption = _native_caption_content(text, labels[1:], completeness == "partial")
+    return _NativeCaption("attributed", completeness, sufficiency, caption)
+
+
 def open_context(caption):
     if not caption:
         return {"context": "unavailable", "signal": None}
@@ -154,7 +324,7 @@ def open_context(caption):
     return {"context": "attributed", "signal": signal}
 
 
-def caption_from_verified_view(xml, handle, package):
+def caption_from_verified_view(xml, handle, package, *, native_diagnostics=None):
     """Read only the already verified XML snapshot. Require one visible attributed caption."""
     if not isinstance(xml, str) or not xml or len(xml) > 128000 or "<!" in xml or not handle or not package:
         return ""
@@ -176,6 +346,23 @@ def caption_from_verified_view(xml, handle, package):
     prefix = package + ":id/"
     cards = [n for n in root.iter("node") if n.get("resource-id")==prefix+"row_feed_media_group"]
     if not cards:
+        native = [node for node in root.iter("node") if node.get("resource-id") == "android:id/list"
+                  and node.get("class") == _NATIVE_FEED_CLASS and node.get("package") == package]
+        # The physical post-reference reader requires the package-scoped list.
+        # Keep its full-caption fallback on the historical branch, even for a
+        # hierarchy containing both kinds of list.
+        if native and not any(node.get("resource-id") == prefix + "list" for node in root.iter("node")):
+            titles = [node for node in root.iter("node") if node.get("resource-id") == prefix + "action_bar_title"]
+            comment_overlay = any(node.get("class") == "android.widget.EditText" or
+                                  node.get("resource-id") == prefix + "layout_comment_thread_post_button"
+                                  for node in root.iter("node"))
+            result = (_read_native_446_caption(native[0], handle, prefix)
+                      if len(native) == len(titles) == 1 and titles[0].get("text") == "Posts" and not comment_overlay
+                      else _NativeCaption("posts_surface_unproven"))
+            if native_diagnostics is not None:
+                native_diagnostics.update(attribution=result.attribution, completeness=result.completeness,
+                                          sufficiency=result.sufficiency)
+            return result.caption
         return _split_feed_caption(root, handle, prefix)
     if len(cards)!=1 or cards[0].get("visible-to-user")=="false":
         return ""

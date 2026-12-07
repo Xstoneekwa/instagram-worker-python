@@ -6,6 +6,7 @@ from threading import Event
 import time
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 import ai_comment_premium as premium
 
@@ -41,7 +42,115 @@ def select(future, xml, **kw):
                                            kw.get("deadline", time.monotonic() + 1), fresh_ack_id=kw.get("ack", ACK))
 
 
+def native_446_fixture(text="Le paillage organique dans les jardins. Une locali", *, partial=True, tags=()):
+    """A manipulable synthetic copy of the observed roles, with no field data."""
+    def node(parent, kind="android.view.ViewGroup", resource="", bounds="", **attrs):
+        return ET.SubElement(parent, "node", {
+            "class": kind, "package": PACKAGE, "resource-id": resource, "bounds": bounds, **attrs,
+        })
+
+    root = ET.Element("hierarchy")
+    prefix = PACKAGE + ":id/"
+    node(root, "android.widget.TextView", prefix + "action_bar_title", text="Posts")
+    feed = node(root, "androidx.recyclerview.widget.RecyclerView", "android:id/list", "[0,100][200,600]")
+    header = node(feed, resource=prefix + "row_feed_profile_header", bounds="[0,100][200,150]")
+    node(header, "android.widget.Button", prefix + "row_feed_photo_profile_name", text="cand", **{"content-desc": "cand"})
+    media = node(feed, bounds="[0,150][200,400]")
+    node(media, "android.widget.ImageView", prefix + "row_feed_photo_imageview")
+    footer = node(feed, bounds="[0,400][200,540]")
+    actions = node(footer, resource=prefix + "row_feed_view_group_buttons", bounds="[0,400][200,450]")
+    for action in ("like", "comment"):
+        node(actions, "android.widget.Button", prefix + "row_feed_button_" + action)
+    wrapper = node(footer, bounds="[0,450][200,500]")
+    layout = node(wrapper, "com.instagram.ui.widget.textview.IgTextLayoutView", bounds="[0,450][200,500]",
+                  text="cand " + text + ("… more" if partial else ""))
+    labels = ["cand", *(tags or (text,)), *(["more"] if partial else [])]
+    for index, label in enumerate(labels):
+        node(layout, "android.widget.Button", bounds=f"[{index * 30},450][{index * 30 + 25},475]",
+             **{"content-desc": label, "enabled": "true", "clickable": "true"})
+    node(footer, "android.widget.TextView", bounds="[0,510][200,530]",
+         text="20 August", **{"content-desc": "20 August", "clickable": "false"})
+    return root, feed, header, footer, layout
+
+
 class PreviewTests(unittest.TestCase):
+    def test_native_446_partial_and_independently_verified_hashtag(self):
+        root, _, _, _, _ = native_446_fixture()
+        frame = ET.tostring(root, encoding="unicode")
+        diagnostics = {}
+        caption = premium.caption_from_verified_view(frame, "cand", PACKAGE, native_diagnostics=diagnostics)
+        self.assertEqual(caption, "Le paillage organique dans les jardins. Une")
+        self.assertEqual(diagnostics, dict(attribution="attributed", completeness="partial", sufficiency="prose"))
+        self.assertEqual(select(ready(), frame), ("selected_preview", FR["text"]))
+        self.assertEqual(select(ready(), frame, ack=None), ("skip_like_ack_unavailable", None))
+        self.assertEqual(select(ready(), frame, deadline=0), ("skip_budget", None))
+
+        root, _, _, _, _ = native_446_fixture("#PaillageOrganique", partial=False, tags=("#PaillageOrganique",))
+        caption = premium.caption_from_verified_view(ET.tostring(root, encoding="unicode"), "cand", PACKAGE)
+        self.assertEqual(caption, "#PaillageOrganique")
+        self.assertEqual(premium.open_context(caption), {"context": "attributed", "signal": None})
+        root, _, _, _, layout = native_446_fixture("Le jardin durable avec #PaillageOrganique.")
+        tag_control = ET.SubElement(layout, "node", {**layout[1].attrib, "content-desc": "#PaillageOrganique",
+                                                      "bounds": "[150,450][195,475]"})
+        layout.remove(tag_control)
+        layout.insert(2, tag_control)
+        frame = ET.tostring(root, encoding="unicode")
+        self.assertEqual(select(ready(), frame), ("selected_preview", FR["text"]))
+
+    def test_native_446_rejects_unproven_and_uninformative_context(self):
+        def caption(tree):
+            return premium.caption_from_verified_view(ET.tostring(tree, encoding="unicode"), "cand", PACKAGE)
+
+        def add_comment_heart(footer, layout, author):
+            layout[0].set("content-desc", author)
+            footer[1].append(ET.Element("node", {"class": "android.widget.Button", "content-desc": "Like"}))
+
+        for author in ("cand", "thirdparty"):
+            root, _, _, footer, layout = native_446_fixture()
+            add_comment_heart(footer, layout, author)
+            self.assertEqual(caption(root), "")
+
+        root, feed, _, footer, _ = native_446_fixture()
+        neighbor = ET.fromstring(ET.tostring(feed))
+        self.assertEqual(len(neighbor), 3)
+        feed.extend(neighbor)
+        self.assertTrue(caption(root))
+        # The next post shows the exact same author and caption. Losing the
+        # first footer must never promote the matching next post.
+        feed.remove(footer)
+        self.assertEqual(caption(root), "")
+
+        root, _, _, footer, _ = native_446_fixture()
+        footer.remove(footer[-1])
+        self.assertEqual(caption(root), "")
+        root, _, header, _, _ = native_446_fixture()
+        ET.SubElement(header, "node", {"resource-id": PACKAGE + ":id/collaborator"})
+        self.assertEqual(caption(root), "")
+        root, _, header, _, _ = native_446_fixture()
+        header[0].set("text", "wrong")
+        self.assertEqual(caption(root), "")
+        root, feed, _, _, _ = native_446_fixture()
+        feed.set("package", "other.app")
+        self.assertEqual(caption(root), "")
+        root, _, _, _, layout = native_446_fixture()
+        layout.set("visible-to-user", "false")
+        self.assertEqual(caption(root), "")
+        root, _, _, _, _ = native_446_fixture()
+        root[0].set("text", "Profile")
+        self.assertEqual(caption(root), "")
+        root, _, _, _, _ = native_446_fixture()
+        ET.SubElement(root, "node", {"class": "android.widget.EditText", "package": PACKAGE})
+        self.assertEqual(caption(root), "")
+        root, _, _, _, _ = native_446_fixture()
+        ET.SubElement(root, "node", {"resource-id": PACKAGE + ":id/list"})
+        self.assertEqual(caption(root), "")
+
+        for text, tags in (("#followme", ("#followme",)), ("#Paillag", ()),
+                           ("un extrait de", ()), ("Like this great post", ())):
+            with self.subTest(text=text):
+                root, _, _, _, _ = native_446_fixture(text, tags=tags)
+                self.assertEqual(caption(root), "")
+
     def test_split_446_first_media_and_caption_provenance(self):
         from tests.test_ai_comment_physical import FixtureAndroidDevice, SimulatedPhone
         phone=SimulatedPhone(446)
