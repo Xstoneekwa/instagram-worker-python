@@ -173,6 +173,7 @@ from instagram_navigation import (
     perform_follow_safe,
     visual_follow_post_action_reconcile,
     open_followers_list_from_profile,
+    source_ct_private_proof_current,
     detect_followers_list_screen,
     detect_followers_list_screen_visual_fallback,
     followers_surface_quick_revalidate,
@@ -14681,6 +14682,46 @@ def _run_followers_list_engine_session(
             d, source_profile_username, pkg, profile_verified=True
         )
         if not _open_ok:
+            if open_list_meta.get("failure_reason") == "source_ct_private_confirmed":
+                archive_request_id = str(run_request_id or _CURRENT_RUN_REQUEST_ID or "")
+
+                def private_proof_current() -> bool:
+                    return (
+                        not device_action_latch.stop_requested()
+                        and source_ct_private_proof_current(d, open_list_meta, source_profile_username, pkg)
+                    )
+
+                try:
+                    if not (supabase_mode and target_id and archive_request_id and private_proof_current()):
+                        raise ValueError("private_ct_archive_scope_unproved")
+                    # A CT checkpoint is only claimed after Followers opens.
+                    # The archive client also checks for any existing CT lease.
+                    archived = supabase_client.archive_verified_private_follow_source(
+                        target_id=str(target_id),
+                        account_id=account_id,
+                        request_id=archive_request_id,
+                        run_id=run_id,
+                        source_username=source_profile_username,
+                        proof_is_current=private_proof_current,
+                    )
+                except Exception as exc:
+                    log(
+                        "error", "source_ct_private_archive_unconfirmed",
+                        target_id=target_id, run_id=run_id, error_type=type(exc).__name__,
+                    )
+                    return _abort_target_acquisition(
+                        40, first_causal_reason="source_ct_private_archive_unconfirmed",
+                        target_outcome="target_open_failed_terminal", retryable=False, safe_to_skip=False,
+                    )
+                log(
+                    "info", "source_ct_private_archived",
+                    target_id=target_id, run_id=run_id,
+                    archive_intent_id=archived["archive_intent_id"], outcome=archived["outcome"],
+                )
+                return _abort_target_acquisition(
+                    40, first_causal_reason="source_ct_private_archived",
+                    target_outcome="target_skipped_current_attempt", retryable=False, safe_to_skip=True,
+                )
             fb_payload = {
                 **open_list_meta,
                 "source_profile_username": source_profile_username,
@@ -22847,6 +22888,9 @@ def _run_followers_list_engine_session(
                         ok_v2_abort_ct, _v2_abort_method, _ = recover_followers_after_candidate_profile_open_not_confirmed(
                             d, source_profile_username, pkg, candidate_username=str(follower_un or ""),
                             require_bound_446_surface=True,
+                            stop_on_unchanged_candidate=(
+                                _ordering_v2.get("reason") == "post_follow_like_open_post_budget_exhausted"
+                            ),
                         )
                     else:
                         ok_v2_abort_ct, _v2_abort_method = return_to_followers_list(

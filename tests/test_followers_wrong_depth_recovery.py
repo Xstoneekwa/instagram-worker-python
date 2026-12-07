@@ -230,6 +230,35 @@ class FollowersWrongDepthRecoveryTests(unittest.TestCase):
             ["observe", "back", "observe", "back", "observe"],
         )
 
+    def test_failed_post_open_does_not_repeat_back_on_the_same_proved_candidate(self):
+        candidate = nav.FollowersRecoverySurface.CANDIDATE_PROFILE
+        observed_candidate = (
+            candidate,
+            {"surface": candidate.value, "fresh_hierarchy_present": True,
+             "action_bar_title": "candidate"},
+        )
+        for version in (372, 446):
+            for recovered in (True, False):
+                with self.subTest(version=version, recovered=recovered):
+                    device = _Device()
+                    destination = (
+                        nav.FollowersRecoverySurface.FOLLOWERS_LIST,
+                        {"surface": "FOLLOWERS_LIST", "target_identity_proved": True},
+                    )
+                    with mock.patch.object(nav, "follow_446_session", return_value=version == 446), \
+                            mock.patch.object(nav, "classify_followers_recovery_surface",
+                                              side_effect=[observed_candidate, observed_candidate,
+                                                           destination if recovered else observed_candidate]):
+                        ok, reason, detail = nav.recover_followers_after_candidate_profile_open_not_confirmed(
+                            device, "source.ct", PKG, candidate_username="candidate",
+                            require_bound_446_surface=version == 446,
+                            stop_on_unchanged_candidate=True,
+                        )
+                    self.assertEqual(ok, recovered)
+                    self.assertEqual(reason, "followers_already_present" if recovered else "followers_recovery_surface_unproved")
+                    self.assertEqual(detail["navigation_actions_used"], 1)
+                    self.assertEqual(device.events, [("back", "back")])
+
     def test_posts_action_bar_is_not_misclassified_as_candidate_without_hint(self) -> None:
         device = _Device()
         with mock.patch.object(

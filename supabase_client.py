@@ -8,7 +8,7 @@ import os
 import re
 import socket
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib import error, parse, request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -198,6 +198,11 @@ def _classify_http_error(exc: error.HTTPError, detail: str) -> str:
     ):
         return "supabase_rpc_not_available"
     if exc.code in {400, 409, 422, 500} and "follow_persistence_" in detail_lower:
+        return "supabase_rpc_business_rule_rejected"
+    if exc.code == 400 and (
+        "archive_transition_target_identity_stale" in detail_lower
+        or "archive_transition_expected_target_invalid" in detail_lower
+    ):
         return "supabase_rpc_business_rule_rejected"
     return base_reason
 
@@ -1962,6 +1967,82 @@ def archive_follow_target_private_streak(
         "archive_intent_id": intent_id,
         "outcome": outcome,
     }
+
+
+def archive_verified_private_follow_source(
+    *, target_id: str, account_id: str, request_id: str, run_id: str,
+    source_username: str, proof_is_current: Callable[[], bool],
+) -> dict[str, Any]:
+    """Retire a directly observed private CT through the canonical archive RPC."""
+    from uuid import NAMESPACE_URL, UUID, uuid5
+
+    tid, aid, request, rid = (str(UUID(value)) for value in (target_id, account_id, request_id, run_id))
+    username = source_username.strip().lstrip("@").lower()
+    if not username or not proof_is_current():
+        raise ValueError("private_ct_archive_proof_unavailable")
+
+    ownership = get_active_client_instagram_account_ownership_rows(aid)
+    if len(ownership) != 1 or ownership[0].get("account_id") != aid:
+        raise ValueError("private_ct_archive_tenant_scope_ambiguous")
+    tenant = str(UUID(str(ownership[0].get("client_id") or "")))
+    requests = _request_json("GET", "account_run_requests", query={
+        "select": "id,run_id,account_id,status,lease_expires_at,cancel_requested_at",
+        "id": f"eq.{request}", "run_id": f"eq.{rid}", "account_id": f"eq.{aid}",
+        "limit": "1",
+    }, request_timeout=3.0, max_retries=0) or []
+    session = requests[0] if len(requests) == 1 else {}
+    expiry = parse_utc_iso_timestamp(session.get("lease_expires_at"))
+    if (
+        (session.get("id"), session.get("run_id"), session.get("account_id")) != (request, rid, aid)
+        or session.get("status") != "running" or session.get("cancel_requested_at")
+        or expiry is None or expiry <= datetime.now(timezone.utc)
+    ):
+        raise ValueError("private_ct_archive_run_lease_unproved")
+
+    target = load_target_by_id(tid) or {}
+    target_version = target.get("updated_at")
+    if (
+        (target.get("id"), target.get("account_id")) != (tid, aid)
+        or _normalize_target_username(target) != username or target.get("deleted_at")
+        or not isinstance(target_version, str) or parse_utc_iso_timestamp(target_version) is None
+        or target.get("status") not in ("valid", "active", "archived")
+    ):
+        raise ValueError("private_ct_archive_target_scope_changed")
+    leases = _request_json("GET", "ig_target_followers_resume_checkpoints", query={
+        "select": "lease_owner_run_id,lease_expires_at", "account_id": f"eq.{aid}",
+        "target_id": f"eq.{tid}", "lease_owner_run_id": "not.is.null",
+    }, request_timeout=3.0, max_retries=0) or []
+    for row in leases:
+        expires = parse_utc_iso_timestamp(row.get("lease_expires_at"))
+        if expires is None or expires > datetime.now(timezone.utc):
+            raise ValueError("private_ct_archive_checkpoint_lease_unreleased")
+    if not proof_is_current() or expiry <= datetime.now(timezone.utc):
+        raise ValueError("private_ct_archive_proof_unavailable")
+
+    intent = str(uuid5(NAMESPACE_URL, f"phonefarm:archive-transition-v1:private-source:{tenant}:{aid}:{tid}:{request}:{rid}"))
+    response = _call_rpc("archive_targets_transition_batch_v1", {"p_request": {
+        "contract": "archive_transition_v1",
+        "tenant_id": tenant, "account_id": aid, "archive_intent_id": intent,
+        "target_ids": [tid], "reason": "source_ct_private_confirmed",
+        "source": "verification_ineligible", "actor_type": "system", "actor_id": None,
+        "evidence_reference": f"native-private-ct/run/{rid}/request/{request}",
+        "expected_target": {"target_id": tid, "normalized_username": username, "updated_at": target_version},
+        "target_patch": {"quality_status": "rejected_private", "is_private": True,
+                         "rejected_reason": "source_ct_private_confirmed"},
+    }}, timeout_seconds=5.0, max_retries=1)
+    if not isinstance(response, dict):
+        raise ValueError("private_ct_archive_receipt_invalid")
+    items = response.get("items")
+    item = items[0] if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict) else {}
+    if (
+        response.get("contract") != "archive_transition_v1"
+        or response.get("archive_intent_id") != intent or response.get("account_id") != aid
+        or response.get("target_ids") != [tid] or item.get("target_id") != tid
+        or item.get("outcome") not in {"archived", "already_archived"}
+        or not parse_utc_iso_timestamp(item.get("archived_at"))
+    ):
+        raise ValueError("private_ct_archive_receipt_mismatch")
+    return {"archive_intent_id": intent, **item}
 
 
 def increment_target_retry_count(target_id: str) -> None:

@@ -1672,6 +1672,26 @@ class PostFollowLikeSamsungFastTest(unittest.TestCase):
             nav.visual_open_recent_post_from_profile.__kwdefaults__["monotonic_deadline"]
         )
 
+    def test_bounded_open_continues_to_live_grid_without_optional_absence_sweep(self) -> None:
+        device = mock.MagicMock()
+        device.window_size.return_value = (1080, 2340)
+        device.screenshot.side_effect = RuntimeError("fixture stops at grid observation")
+        foreground = {"current_package": "com.instagram.android", "current_activity": "profile"}
+        with mock.patch.object(nav.time, "monotonic", return_value=1.0), \
+                mock.patch.object(nav, "_followers_current_pkg_activity", return_value=foreground), \
+                mock.patch.object(nav, "visual_target_profile_lock_verify", return_value={"ok": True}), \
+                mock.patch.object(nav, "visual_profile_has_no_posts") as no_posts, \
+                mock.patch.object(nav, "screenshot", side_effect=RuntimeError("fixture stops at grid observation")):
+            result = nav.visual_open_recent_post_from_profile(
+                device, source_profile_username="ct", expected_follower_username="candidate",
+                likes_perf_phase_t0=time.perf_counter(), monotonic_deadline=4.0,
+            )
+        self.assertFalse(result["post_detected"])
+        self.assertTrue(result["failure_reason"].startswith("screenshot_failed:"))
+        no_posts.assert_not_called()
+        device.screenshot.assert_called_once()
+        device.click.assert_not_called()
+
     def test_no_posts_tier1_single_signal_defers_to_existing_safe_path(self) -> None:
         device = mock.MagicMock()
         contract_ctx = mock.MagicMock()

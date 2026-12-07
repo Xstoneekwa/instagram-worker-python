@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import ast
 import inspect
+import io
+import json
 import os
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import account_session_orchestrator as session
 import instagram_navigation as nav
@@ -5310,6 +5315,221 @@ class FollowTargetPrivateStreakRuntimeIntegrationTests(unittest.TestCase):
         self.assertLess(release_index, archive_index)
         self.assertIn("target_exhausted_private_streak_retired", source)
         self.assertIn("no_new_candidate_started=True", source)
+
+
+class PrivateSourceCtIntegrationTests(unittest.TestCase):
+    account = "10000000-0000-4000-8000-000000000002"
+    tenant = "10000000-0000-4000-8000-000000000001"
+    private_id = "10000000-0000-4000-8000-000000000010"
+    public_id = "10000000-0000-4000-8000-000000000011"
+    request = "10000000-0000-4000-8000-000000000020"
+    run_id = "10000000-0000-4000-8000-000000000021"
+
+    def test_refresh_and_node_diagnostics_do_not_add_foreground_queries(self):
+        device = FakeFollowersPostTapDevice("<hierarchy/>")
+        with patch.object(device, "app_current", wraps=device.app_current) as foreground, \
+                patch.object(nav.time, "sleep"), patch.object(nav, "log"):
+            nav.followers_force_hierarchy_refresh(device, source_profile_username="fixture.ct")
+            self.assertEqual(device.dump_calls, 3)
+            foreground.assert_called_once_with()
+            nav.followers_dump_visible_nodes_for_debug(
+                device, source_profile_username="fixture.ct", hierarchy_xml="<hierarchy/>",
+            )
+            foreground.assert_called_once_with()
+
+    def private_xml(self, package):
+        return f'''<hierarchy>
+          <node package="{package}" resource-id="{package}:id/profile_action_bar">
+            <node package="{package}" resource-id="{package}:id/action_bar_title" text="fixture.private" />
+          </node>
+          <node package="{package}" resource-id="{package}:id/profile_header_container">
+            <node package="{package}" resource-id="{package}:id/row_profile_header_empty_profile_notice_container">
+              <node package="{package}" resource-id="{package}:id/row_profile_header_empty_profile_notice_title"
+                    text="This account is private" visible-to-user="true" />
+            </node>
+          </node>
+        </hierarchy>'''
+
+    def test_conflicting_visual_fallback_never_overrides_exact_native_private_proof(self):
+        for package in ("com.instagram.android", "com.instagram.androie"):
+            with self.subTest(package=package):
+                xml = self.private_xml(package)
+                device = FakeFollowersPostTapDevice(xml, package=package)
+                with patch.object(nav.config, "INSTAGRAM_PACKAGE", package), patch.object(
+                    nav, "detect_followers_list_screen_visual_fallback",
+                    return_value={"visual_match": True, "visual_user_rows_detected": 21},
+                ) as visual:
+                    proof = nav.detect_followers_list_screen(
+                        device, source_profile_username="fixture.private", hierarchy_xml=xml
+                    )
+                    result = nav._followers_apply_visual_fallback_if_needed(
+                        device, proof, None, "fixture.private", phase="fixture"
+                    )
+                    valid, reason = nav._followers_entry_v2_transition_visual_rendered_strong_gates(
+                        device, result, {"semantic_followers_metric": True},
+                    )
+                self.assertFalse(result["is_followers_list"])
+                self.assertFalse(valid)
+                self.assertEqual(reason, "source_ct_private_confirmed")
+                visual.assert_not_called()
+                self.assertFalse(nav._source_ct_private_from_xml(xml, "fixture.other", package))
+                self.assertFalse(nav._source_ct_private_from_xml(xml, "fixture.private", package + ".other"))
+                self.assertFalse(nav._source_ct_private_from_xml(
+                    xml.replace("profile_header_container", "suggested_accounts"),
+                    "fixture.private", package,
+                ))
+
+    def test_native_private_archive_requires_receipt_before_real_rotation(self):
+        for package in ("com.instagram.android", "com.instagram.androie"):
+            for failure in (None, "lost_then_replayed", "lost_response", "wrong_receipt",
+                            "lease_active", "renamed", "missing_version", "stale_under_lock"):
+                with self.subTest(package=package, failure=failure):
+                    self._archive_and_rotate(package, failure)
+
+    def _archive_and_rotate(self, package, failure, *, private_xml=None, read_targets=None, archive=None):
+        device = FakeFollowersEntryDevice(private_xml or self.private_xml(package))
+        expiry = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+        archived_at = datetime.now(timezone.utc).isoformat()
+        version = "2026-12-07T10:00:00.12345+00:00"
+        state = {
+            self.private_id: dict(id=self.private_id, account_id=self.account,
+                                  target_username="fixture.private", status="valid", quality_status="eligible",
+                                  updated_at=version),
+            self.public_id: dict(id=self.public_id, account_id=self.account,
+                                 target_username="fixture.public", status="valid", quality_status="eligible"),
+        }
+        calls = []
+        request_bytes = []
+        receipts = {}
+
+        def rest(method, table, *, query, **kwargs):
+            self.assertEqual(method, "GET")
+            if table == "account_run_requests":
+                return [dict(id=self.request, run_id=self.run_id, account_id=self.account,
+                             status="running", lease_expires_at=expiry)]
+            if table == "ig_target_followers_resume_checkpoints":
+                return [dict(lease_owner_run_id="other", lease_expires_at=expiry)] if failure == "lease_active" else []
+            if table == "ig_targets":
+                if read_targets is not None:
+                    return read_targets(query)
+                if "id" in query:
+                    row = dict(state[query["id"].removeprefix("eq.")])
+                    if failure == "renamed":
+                        row["target_username"] = "fixture.other"
+                    if failure == "missing_version":
+                        row.pop("updated_at")
+                    return [row]
+                return [dict(row) for row in state.values() if row["status"] in {"valid", "active"}]
+            self.fail(f"unexpected fixture read: {table}")
+
+        def urlopen(http_request, *, timeout):
+            self.assertEqual(http_request.full_url, "http://fixture.invalid/rest/v1/rpc/archive_targets_transition_batch_v1")
+            self.assertEqual(timeout, 5.0)
+            request_bytes.append(http_request.data)
+            request = json.loads(http_request.data)["p_request"]
+            self.assertEqual(request["tenant_id"], self.tenant)
+            self.assertEqual(request["account_id"], self.account)
+            self.assertEqual(request["target_ids"], [self.private_id])
+            self.assertEqual(request["source"], "verification_ineligible")
+            self.assertEqual(request["expected_target"], {
+                "target_id": self.private_id, "normalized_username": "fixture.private", "updated_at": version,
+            })
+            calls.append(request)
+            if failure == "lost_response":
+                raise TimeoutError("fixture unavailable")
+            if archive is not None:
+                receipt = archive(request)
+            elif failure == "stale_under_lock":
+                receipt = None
+            else:
+                intent = request["archive_intent_id"]
+                if intent not in receipts:
+                    state[self.private_id].update(request["target_patch"], status="archived",
+                                                  archived_at=archived_at, updated_at=archived_at)
+                    receipts[intent] = dict(
+                        contract="archive_transition_v1", account_id=self.account, archive_intent_id=intent,
+                        target_ids=[self.private_id],
+                        items=[dict(target_id=self.private_id, outcome="archived", archived_at=archived_at)],
+                    )
+                receipt = receipts[intent]
+            if receipt is None:
+                raise HTTPError(http_request.full_url, 400, "Check violation", None, io.BytesIO(
+                    b'{"code":"23514","message":"archive_transition_target_identity_stale"}'
+                ))
+            if failure == "lost_then_replayed" and len(request_bytes) == 1:
+                raise TimeoutError("first reply lost after commit")
+            if failure == "wrong_receipt":
+                receipt = {**receipt, "archive_intent_id": "invalid"}
+            return io.BytesIO(json.dumps(receipt).encode())
+
+        def scan(device, **kwargs):
+            if kwargs["target_id"] == self.public_id:
+                calls.append("rotated_to_public")
+                scan.last_session_summary = {"follows_completed_count": 1, "follow_stop_reason": "global_follow_cap_reached"}
+                return 0
+            summary = {}
+            code = runner._run_followers_list_engine_session(device, invocation_summary=summary, **kwargs)
+            scan.last_session_summary = summary
+            return code
+
+        with ExitStack() as stack:
+            for module, names in (
+                (runner, dict(_CURRENT_RUN_REQUEST_ID=self.request, _RUNTIME_FOLLOW_COUNT=0)),
+                (nav.config, dict(INSTAGRAM_PACKAGE=package, ENABLE_FOLLOWERS_ENTRY_ENGINE_V2=True)),
+            ):
+                for name, value in names.items():
+                    stack.enter_context(patch.object(module, name, value))
+            for module, fns in (
+                (runner, {
+                    "_process_follow_candidate_recovery_batch": (True, 0, ""),
+                    "_project_future_v1_post_tap_follow_intents": True,
+                    "_recover_verified_follow_persistence_intents": "RECOVERY_NOT_REQUIRED",
+                    "_follow_persistence_intent_enabled_for_account": False,
+                    "_safe_supabase_call": None, "ensure_global_search_surface": {"ok": True},
+                    "_open_search_with_recovery": True, "type_search": True, "open_accounts_tab": True,
+                    "tap_account_result": True, "verify_profile": True,
+                }),
+                (nav, {"verify_app_foreground": True, "_guess_profile_screen": "likely_profile",
+                       "_followers_current_pkg_activity": {"current_package": package}}),
+                (supabase_client, {"get_follow_runtime_cap_inputs": {},
+                                   "get_active_client_instagram_account_ownership_rows":
+                                   [{"client_id": self.tenant, "account_id": self.account}]}),
+                (session, {"_record_follow_target_metric": None, "_observe_target_availability": None}),
+            ):
+                for name, value in fns.items():
+                    stack.enter_context(patch.object(module, name, return_value=value))
+            stack.enter_context(patch("account_commercial_policy.load_account_commercial_policy_revision", return_value={}))
+            stack.enter_context(patch.object(runner.device_action_latch, "stop_requested", return_value=False))
+            stack.enter_context(patch.object(supabase_client, "_request_json", side_effect=rest))
+            stack.enter_context(patch.object(supabase_client, "_base_url", return_value="http://fixture.invalid"))
+            stack.enter_context(patch.object(supabase_client, "_service_key", return_value="fixture"))
+            stack.enter_context(patch.object(supabase_client, "_rest_retry_backoff_seconds", return_value=0))
+            stack.enter_context(patch.object(supabase_client.request, "urlopen", side_effect=urlopen))
+            result = session._run_follow_target_rotation(
+                device, account_id=self.account, account_username="account", run_id=self.run_id,
+                follow_targets=[target(self.private_id, "fixture.private", 0), target(self.public_id, "fixture.public", 1)],
+                run_followers_list_engine_session=scan, supabase_mode=True,
+                warm_session_used=False, force_stop_used=False, max_targets_per_run=2,
+                authorized_follow_quota=1,
+            )
+            self.assertEqual(device.clicks, [])
+            if failure in (None, "lost_then_replayed"):
+                self.assertEqual(calls[-1], "rotated_to_public")
+                self.assertEqual(result["global_follows_completed"], 1)
+                self.assertEqual([r["id"] for r in supabase_client.load_eligible_follow_targets(self.account)], [self.public_id])
+                if archive is None:
+                    self.assertEqual(len(receipts), 1)
+            else:
+                self.assertNotIn("rotated_to_public", calls)
+                self.assertEqual(result["global_follows_completed"], 0)
+                self.assertEqual(result["reason"], "source_ct_private_archive_unconfirmed")
+                if failure in {"lease_active", "renamed", "missing_version"}:
+                    self.assertEqual(calls, [])
+            if failure in {"lost_then_replayed", "lost_response"}:
+                self.assertEqual(len(request_bytes), 2)
+                self.assertEqual(request_bytes[0], request_bytes[1])
+            elif failure == "stale_under_lock":
+                self.assertEqual(len(request_bytes), 1)
 
 
 if __name__ == "__main__":

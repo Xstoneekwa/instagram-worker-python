@@ -18711,6 +18711,12 @@ def detect_followers_list_screen(
         "current_activity": cur_act,
         "current_screen_guess": "unknown",
     }
+    if hierarchy_xml:
+        private = _source_ct_private_open_failure(d, hierarchy_xml, source_profile_username, pkg, cur_pkg)
+        if private:
+            out.update(private, current_screen_guess="likely_profile")
+            return out
+
     def _probe_fail(phase: str, exc: BaseException) -> None:
         log(
             "warning",
@@ -31640,6 +31646,13 @@ def visual_open_recent_post_from_profile(
             reuse_reason=reuse_post_existence_reason,
             tap_authorized=False,
         )
+    elif monotonic_deadline is not None:
+        # The optional absence sweep uses selectors and a hierarchy RPC without
+        # a caller-controlled transport deadline. The bounded open can still
+        # inspect and validate the live grid with its existing proof gates.
+        np_check = {}
+        log("info", "visual_profile_no_posts_recheck_skipped_open_budget",
+            source_profile_username=source_profile_username, tap_authorized=False)
     else:
         np_check = visual_profile_has_no_posts(
             d,
@@ -41497,6 +41510,8 @@ def _followers_apply_visual_fallback_if_needed(
     *,
     phase: str,
 ) -> dict[str, Any]:
+    if det.get("failure_reason") == "source_ct_private_confirmed":
+        return det
     if det.get("is_followers_list"):
         return det
     if not bool(getattr(config, "ENABLE_FOLLOWERS_VISUAL_FALLBACK", False)):
@@ -41567,28 +41582,21 @@ def followers_force_hierarchy_refresh(
     )
     for i in range(1, 4):
         _followers_poll_hierarchy_refresh(d)
-        pkg, act = _followers_pkg_activity_for_scroll_log(d)
         log(
             "info",
             "followers_force_refresh_dump",
             refresh_index=i,
-            current_activity=act,
-            current_package=pkg,
             source_profile_username=source_profile_username,
         )
         if i < 3:
             time.sleep(0.5)
-    try:
-        d.app_current()
-    except Exception:
-        pass
-    pkg, act = _followers_pkg_activity_for_scroll_log(d)
+    foreground = _followers_current_pkg_activity(d)
     log(
         "info",
         "followers_force_refresh_done",
         refresh_index=3,
-        current_activity=act,
-        current_package=pkg,
+        current_activity=foreground["current_activity"],
+        current_package=foreground["current_package"],
         source_profile_username=source_profile_username,
     )
 
@@ -42131,6 +42139,8 @@ def _followers_run_followers_list_open_poll_phases(
     )
     tap_diag["followers_after_tap_immediate_xml_path"] = paths.get("xml_path")
     tap_diag["followers_list_post_tap_capture_done"] = True
+    if det_imm.get("failure_reason") == "source_ct_private_confirmed":
+        return False, det_imm, det_imm, _FOLLOWERS_POST_TAP_DETECT_ATTEMPT_COUNT
     if det_imm.get("is_followers_list"):
         return True, det_imm, det_imm, _FOLLOWERS_POST_TAP_DETECT_ATTEMPT_COUNT
     return _followers_poll_followers_list_opened_after_immediate(
@@ -43390,9 +43400,6 @@ def followers_dump_visible_nodes_for_debug(
     out["node_count"] = len(nodes_full)
     out["nodes"] = nodes_full
     out["sample_nodes"] = nodes_full[:45]
-    pkg, act = _followers_pkg_activity_for_scroll_log(d)
-    out["current_package"] = pkg
-    out["current_activity"] = act
     out["source_profile_username"] = source_profile_username
     return out
 
@@ -43429,7 +43436,6 @@ def _followers_run_visual_open_xml_empty_diagnostic(
         source_profile_username=source_profile_username,
         hierarchy_xml=hier_text,
     )
-    pkg, act = _followers_pkg_activity_for_scroll_log(d)
     log(
         "info",
         "followers_candidate_node_dump",
@@ -43439,8 +43445,8 @@ def _followers_run_visual_open_xml_empty_diagnostic(
         imageview_count=dump.get("imageview_count"),
         sample_nodes=dump.get("sample_nodes"),
         source_profile_username=source_profile_username,
-        current_activity=act,
-        current_package=pkg,
+        current_activity=det_after.get("current_activity"),
+        current_package=det_after.get("current_package"),
         parse_error=dump.get("parse_error"),
         y_band=dump.get("y_band"),
     )
@@ -43992,6 +43998,91 @@ def _followers_entry_v2_action_bar_title_from_hierarchy_xml(hierarchy_xml: str) 
             if title:
                 return title
     return ""
+
+
+def _source_ct_private_from_xml(hierarchy_xml: str, username: str, package: str) -> bool:
+    """Use the profile's native privacy notice, scoped to the verified title."""
+    notice = "row_profile_header_empty_profile_notice_title"
+    if not package or not username or notice not in hierarchy_xml:
+        return False
+    try:
+        root = ET.fromstring(hierarchy_xml)
+    except ET.ParseError:
+        return False
+    prefix = package + ":id/"
+    parents = {child: parent for parent in root.iter() for child in parent}
+
+    def visible(node: ET.Element) -> bool:
+        return node.get("package") == package and node.get("visible-to-user") != "false"
+
+    def within(node: ET.Element, resource: str) -> bool:
+        while node in parents:
+            node = parents[node]
+            if visible(node) and node.get("resource-id") == prefix + resource:
+                return True
+        return False
+
+    titles = {
+        _normalize_handle(node.get("text") or node.get("content-desc") or "")
+        for node in root.iter("node")
+        if visible(node)
+        and node.get("resource-id") in {
+            prefix + "action_bar_title", prefix + "action_bar_large_title_auto_size",
+        }
+        and within(node, "profile_action_bar")
+    }
+    if titles != {_normalize_handle(username)}:
+        return False
+    return any(
+        visible(node)
+        and node.get("resource-id") == prefix + notice
+        and (node.get("text") or "").strip().casefold().rstrip(".") in {
+            "this account is private", "ce compte est privé", "esta cuenta es privada",
+        }
+        and within(node, "row_profile_header_empty_profile_notice_container")
+        and within(node, "profile_header_container")
+        for node in root.iter("node")
+    )
+
+
+def _source_ct_private_open_failure(
+    d: u2.Device, hierarchy_xml: str, username: str, package: str, foreground: str | None,
+) -> dict[str, Any]:
+    if foreground != package or not _source_ct_private_from_xml(hierarchy_xml, username, package):
+        return {}
+    generations = followers_proof.current_generations(
+        _followers_surface_scope(d, source_profile_username=username)
+    )
+    return {
+        "failure_reason": "source_ct_private_confirmed",
+        "source_profile_username": _normalize_handle(username),
+        "current_package": package,
+        "private_observed_at": time.perf_counter(),
+        "private_navigation_generation": generations.navigation_generation,
+        "private_scroll_generation": generations.scroll_generation,
+        "private_continuity_epoch": generations.continuity_epoch,
+    }
+
+
+def source_ct_private_proof_current(
+    d: u2.Device, proof: dict[str, Any], username: str, package: str,
+) -> bool:
+    if (
+        proof.get("failure_reason") != "source_ct_private_confirmed"
+        or proof.get("source_profile_username") != _normalize_handle(username)
+        or proof.get("current_package") != package
+        or not isinstance(proof.get("private_observed_at"), (int, float))
+        or not 0 <= time.perf_counter() - proof["private_observed_at"] <= 3.0
+    ):
+        return False
+    generations = followers_proof.current_generations(
+        _followers_surface_scope(d, source_profile_username=username)
+    )
+    return (
+        proof.get("private_navigation_generation") == generations.navigation_generation
+        and proof.get("private_scroll_generation") == generations.scroll_generation
+        and proof.get("private_continuity_epoch") == generations.continuity_epoch
+    )
 
 
 def _followers_entry_v2_rid_is_familiar_followers_column(rid: str) -> bool:
@@ -45146,6 +45237,8 @@ def _followers_entry_v2_transition_visual_rendered_strong_gates(
     det: dict[str, Any],
     tap_diag: dict[str, Any],
 ) -> tuple[bool, str]:
+    if det.get("failure_reason") == "source_ct_private_confirmed":
+        return False, "source_ct_private_confirmed"
     if not _followers_entry_v2_post_tap_semantic_followers_context(tap_diag):
         return False, "not_semantic_post_tap_context"
     if _followers_entry_v2_unchanged_source_profile_evidence(det, tap_diag):
@@ -46791,6 +46884,13 @@ def _followers_entry_post_tap_xml_fast_poll(
         reason = "hierarchy_empty"
         own: dict[str, Any] = {}
         if hier_text.strip():
+            private = _source_ct_private_open_failure(
+                d, hier_text, source_profile_username,
+                str(getattr(config, "INSTAGRAM_PACKAGE", "") or "com.instagram.android"),
+                pkg_meta.get("current_package"),
+            )
+            if private:
+                return False, private, attempt
             ok, det, reason, own = _followers_entry_post_tap_xml_fast_detect_from_hierarchy(
                 hier_text,
                 source_profile_username=source_profile_username,
@@ -46891,11 +46991,15 @@ def _followers_entry_v2_post_tap_confirm(
         tap_diag["followers_list_post_tap_capture_done"] = False
         tap_diag["entry_engine_v2"] = True
         return True, fast_det, fast_det, fast_attempts
+    if fast_det.get("failure_reason") == "source_ct_private_confirmed":
+        return False, fast_det, fast_det, fast_attempts
     paths, det_imm = _followers_after_tap_immediate_capture_and_detect(
         d,
         source_profile_username=source_profile_username,
         settle_seconds=float(post_tap_settle_s),
     )
+    if det_imm.get("failure_reason") == "source_ct_private_confirmed":
+        return False, det_imm, det_imm, _FOLLOWERS_POST_TAP_DETECT_ATTEMPT_COUNT
     det_imm = _followers_entry_v2_enrich_transition_visual_detail(
         d,
         dict(det_imm),
@@ -47057,6 +47161,8 @@ def _followers_entry_v2_post_tap_confirm(
             source_profile_username,
             phase="followers_entry_v2_second_pass",
         )
+    if det2.get("failure_reason") == "source_ct_private_confirmed":
+        return False, det_imm, det2, _FOLLOWERS_POST_TAP_DETECT_ATTEMPT_COUNT
     det2 = _followers_entry_v2_enrich_transition_visual_detail(
         d,
         dict(det2),
@@ -47529,6 +47635,11 @@ def _open_followers_list_from_profile_v2(
             )
         except Exception:
             hier_followers_entry = ""
+    private = _source_ct_private_open_failure(
+        d, hier_followers_entry, source_profile_username, pkg, pkg_meta.get("current_package")
+    )
+    if private:
+        return False, private
     stats_band_xml_path_val: str | None = None
     if hier_followers_entry:
         try:
@@ -48025,6 +48136,8 @@ def _open_followers_list_from_profile_v2(
             opened, after_det, last_det, poll_n = _v2_post_tap_confirm_wrapped(
                 settle_use
             )
+            if last_det.get("failure_reason") == "source_ct_private_confirmed":
+                return False, last_det
             ab_after = str(last_det.get("action_bar_title") or "")[:120]
             is_list = bool(last_det.get("is_followers_list"))
             guess = str(last_det.get("current_screen_guess") or "")
@@ -48132,6 +48245,8 @@ def _open_followers_list_from_profile_v2(
             _followers_open_emit_failure(fmeta)
             return False, fmeta
         opened, after_det, last_det, poll_n = _v2_post_tap_confirm_wrapped(2.0)
+    if last_det.get("failure_reason") == "source_ct_private_confirmed":
+        return False, last_det
     if opened:
         log(
             "info",
@@ -48276,6 +48391,11 @@ def _try_followers_entry_fast_path_from_profile(
     except Exception:
         w, h = 1080, 1920
     hierarchy_xml = followers_dump_fresh_hierarchy(d, store_in_cache=False)
+    private = _source_ct_private_open_failure(
+        d, hierarchy_xml or "", source_profile_username, pkg, pkg_meta.get("current_package")
+    )
+    if private:
+        return "failed", private
     candidate, reason = _followers_entry_fast_path_exact_xml_candidate(
         hierarchy_xml,
         w=int(w),
@@ -48395,6 +48515,8 @@ def _try_followers_entry_fast_path_from_profile(
     finally:
         _followers_release_post_tap_detection_lock(source_profile_username)
 
+    if last_det.get("failure_reason") == "source_ct_private_confirmed":
+        return "failed", last_det
     if opened:
         log(
             "info",
@@ -48700,6 +48822,16 @@ def open_followers_list_from_profile(
             before_scan_cap=before_scan_cap,
         )
 
+    try:
+        xml_path = before_scan_cap.get("xml_path")
+        before_scan_xml = Path(xml_path).read_text(encoding="utf-8") if xml_path else ""
+    except OSError:
+        before_scan_xml = ""
+    private = _source_ct_private_open_failure(
+        d, before_scan_xml, source_profile_username, pkg, pkg_meta.get("current_package")
+    )
+    if private:
+        return False, private
     element_ok, tap_diag = _tap_profile_followers_stat(d, pre_scan=None)
     tap_diag["debug_before_scan_screenshot_path"] = before_scan_cap.get("screenshot_path")
     tap_diag["debug_before_scan_xml_path"] = before_scan_cap.get("xml_path")
@@ -48750,6 +48882,9 @@ def open_followers_list_from_profile(
     except Exception:
         _followers_release_post_tap_detection_lock(source_profile_username)
         raise
+    if last_det.get("failure_reason") == "source_ct_private_confirmed":
+        _followers_release_post_tap_detection_lock(source_profile_username)
+        return False, last_det
     if tap_diag.get("followers_exact_rid_used"):
         pkg_post = _followers_current_pkg_activity(d)
         log(
@@ -48826,6 +48961,9 @@ def open_followers_list_from_profile(
             except Exception:
                 _followers_release_post_tap_detection_lock(source_profile_username)
                 raise
+            if last_det2.get("failure_reason") == "source_ct_private_confirmed":
+                _followers_release_post_tap_detection_lock(source_profile_username)
+                return False, last_det2
             if opened2:
                 log(
                     "info",
@@ -66161,6 +66299,7 @@ def recover_followers_after_candidate_profile_open_not_confirmed(
     max_navigation_actions: int = 3,
     require_bound_446_surface: bool = False,
     exact_return_snapshot: dict[str, Any] | None = None,
+    stop_on_unchanged_candidate: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Recover Followers from the current proved surface, one action at a time."""
 
@@ -66169,6 +66308,7 @@ def recover_followers_after_candidate_profile_open_not_confirmed(
     actions_used = 0
     observations: list[dict[str, Any]] = []
     unknown_observations = 0
+    unchanged_candidate_rechecked = False
 
     while True:
         surface, observation = classify_followers_recovery_surface(
@@ -66286,6 +66426,24 @@ def recover_followers_after_candidate_profile_open_not_confirmed(
             FollowersRecoverySurface.CANDIDATE_PROFILE,
             FollowersRecoverySurface.POST_SURFACE,
         }:
+            if stop_on_unchanged_candidate and actions_used and len(observations) > 1:
+                # An ACK is not progress. Permit one read of a settling UI before
+                # discarding another Back from the same proved candidate depth.
+                previous = observations[-2]
+                if (
+                    surface == FollowersRecoverySurface.CANDIDATE_PROFILE
+                    and previous.get("surface") == observation.get("surface")
+                    and observation.get("fresh_hierarchy_present") is True
+                    and previous.get("fresh_hierarchy_present") is True
+                    and _normalize_handle(str(observation.get("action_bar_title") or ""))
+                    == _normalize_handle(str(previous.get("action_bar_title") or ""))
+                    == _normalize_handle(candidate_username)
+                ):
+                    if unchanged_candidate_rechecked:
+                        break
+                    unchanged_candidate_rechecked = True
+                    continue
+                unchanged_candidate_rechecked = False
             if actions_used >= max_actions:
                 break
             followers_invalidate_surface_for_navigation(
