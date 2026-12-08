@@ -1,11 +1,12 @@
 """Test both independent Mainline entry points at the actual Option B scope join."""
 from concurrent.futures import Future
+from hashlib import sha256
 import time
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from ai_comment_premium import _STAGE_FIELDS, decide_v2_open, fallback_work, post_first_work
+from ai_comment_premium import _STAGE_FIELDS, begin_v2_like_read, decide_v2_open, fallback_work, post_first_work, stage_key
 from follow60_business_session_binding_v1 import create_mainline_business_session_binding, build_candidate_stage_binding
 from follow60_ordering_v2_behavioral_canary_v1 import build_mainline_ordering_v2_binding
 from follow_persistence_intent import MUTATION_INTENT_SCHEMA
@@ -66,3 +67,59 @@ class MainlinePostFirstJoinTests(TestCase):
         self.assertEqual(seen["reason"], "skip_like_ack_unavailable")
         self.assertEqual(seen["open"]["signal"], "fr")
         send.assert_not_called()
+
+    def test_open_admission_uses_exact_parent_receipt_and_allows_preview_without_media_reference(self):
+        account, run, request, session, target, root = (str(uuid4()) for _ in range(6))
+        candidate = "synthetic_candidate"
+        action = deterministic_action_id(account, run, candidate)
+        stable, nonce, visual = "a" * 64, "b" * 32, "xml_list:synthetic_candidate"
+        scope = dict(account_id=account, run_id=run, request_id=request, business_session_id=session,
+                     attempt_id=1, source_target_id=target, action_id=visual, worker_sha="c" * 40)
+        visit = dict(account=account, run=run, request=request, session=session, attempt=1, ct=target,
+                     package="com.instagram.android", action=action, visual=sha256(visual.encode()).hexdigest(),
+                     visit=sha256(f"{stable}|{nonce}".encode()).hexdigest(), stable=stable, root=root, version=446)
+        viewer = dict(ai_comment_intent_nonce=nonce, navigation_generation="ui:6", proof_hash="d" * 64)
+        proof = dict(post=viewer["proof_hash"], generation="ui:6", stable=stable, ct=target,
+                     root=root, worker=scope["worker_sha"], visual=visual, method="roi")
+        observation = dict(proof=proof, observed_at="2026-12-08T16:00:00+00:00")
+        seen = dict(scope=scope, post="e" * 64, reason="skip_like_ack_unavailable",
+                    open={"context": "attributed", "signal": "fr"})
+        pre = dict(already_liked=False, semantic_like_state="like")
+        verified = dict(liked_verified=True, verification_method="roi")
+        rpc = Mock()
+        future = Future()
+
+        def immediate(job):
+            job()
+            return future
+
+        with patch("ai_comment_physical.post_reference", return_value=None), \
+             patch("ai_comment_physical.submit_io", side_effect=immediate), \
+             patch("supabase_client.call_rpc_once", rpc):
+            for change in ({"generation": "ui:7"}, {"post": "f" * 64}, {"root": session}, {"stable": "f" * 64}):
+                wrong = dict(observation, proof=dict(proof, **change))
+                self.assertIsNone(begin_v2_like_read(visit, seen, "xml", candidate, visit["package"], pre,
+                                                    verified, "worker", observation=wrong, viewer=viewer))
+            self.assertIsNone(begin_v2_like_read(visit, seen, "xml", candidate, visit["package"], pre,
+                                                verified, "worker", observation=None, viewer=viewer))
+            rpc.assert_not_called()
+            pending = begin_v2_like_read(visit, seen, "xml", candidate, visit["package"], pre, verified,
+                                         "worker", observation=observation, viewer=viewer)
+        claim = dict(visit, post=None)
+        rpc.assert_called_once_with("ai_comment_parent_like_v2",
+                                    {"p_worker": "worker", "p_claim": claim, "p_observation": observation},
+                                    timeout_seconds=1)
+        self.assertEqual(pending, (claim, future))
+        event = str(uuid4())
+        preview = {key: visit[key] for key in ("account", "request", "run", "ct", "action")}
+        from tests.test_ai_comment_premium import FR
+        preview.update(like_event_id=event, like_stage_key=stage_key(action), revision=1, client=str(uuid4()),
+                       company=str(uuid4()), entries=[FR], used=[], publication_versions=[446])
+        future.set_result(dict(claim=claim, event=event, preview=preview, proof_source="follow60_parent_journal"))
+        sender = Mock()
+        with patch("ai_comment_premium.caption_from_verified_view", side_effect=AssertionError("unexpected reread")):
+            self.assertIsNone(decide_v2_open(pending, seen, "xml", candidate, visit["package"], time.monotonic()+1,
+                                            sender, caption="Le sol du jardin #paillage_organique"))
+        self.assertEqual(seen["reason"], "selected_preview")
+        self.assertEqual(seen["open"]["signal"], "fr")
+        sender.assert_not_called()

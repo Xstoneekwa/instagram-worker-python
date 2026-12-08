@@ -63980,10 +63980,11 @@ def run_post_follow_post_likes_phase(
                     from ai_comment_premium import post_first_observation
 
                     caption_xml = ver.pop("comment_verified_xml", "") or post_open_audit.get("snapshot_xml") or ""
+                    caption_out = []
                     seen = post_first_observation(
                         open_out, authoritative_binding, cand, pkg,
                         verified_view=target_count == 1 and post_identity_confirmed and like_out.get("real_tap_sent") is True,
-                        tap_context=like_out.get("post_tap_verification_context"), xml=caption_xml,
+                        tap_context=like_out.get("post_tap_verification_context"), xml=caption_xml, caption_out=caption_out,
                     )
                     if seen:
                         out["ai_comment_observed_post"] = seen["post"]
@@ -63992,7 +63993,10 @@ def run_post_follow_post_likes_phase(
                             from ai_comment_premium import begin_v2_like_read, decide_v2_open
 
                             visit, worker = comment_v2_visit
-                            pending = begin_v2_like_read(visit, seen, caption_xml, cand, pkg, al_pre, ver, worker)
+                            pending = begin_v2_like_read(
+                                visit, seen, caption_xml, cand, pkg, al_pre, ver, worker,
+                                observation=out.get("verified_like_observation"), viewer=open_out["post_open_context_v1"],
+                            )
                             if pending:
                                 def before_post_back():
                                     if device_action_latch.stop_requested():
@@ -64000,7 +64004,10 @@ def run_post_follow_post_likes_phase(
                                     remaining = budget_s - (time.perf_counter() - t_all)
                                     deadline = time.monotonic() + min(0.002, remaining)
                                     try:
-                                        result = decide_v2_open(pending, seen, caption_xml, cand, pkg, deadline, comment_execution)
+                                        result = decide_v2_open(
+                                            pending, seen, caption_xml, cand, pkg, deadline, comment_execution,
+                                            caption=caption_out[0],
+                                        )
                                     except Exception:
                                         result = "hold_execution_unverified"
                                     from ai_comment_premium import persist_v2_decision

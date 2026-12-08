@@ -553,7 +553,8 @@ def fallback_open_trace(xml, handle, package, first_proven):
             "open": {**open_context(caption), "at_ms": time.time_ns() // 1_000_000}}
 
 
-def post_first_observation(opened, binding, handle, package, *, verified_view, already=False, xml="", tap_context=None):
+def post_first_observation(opened, binding, handle, package, *, verified_view, already=False, xml="", tap_context=None,
+                           caption_out=None):
     """Observe the already opened SAFE cell. Its producer uses one-based absolute indices."""
     scope = {k: binding.get(k) for k in _STAGE_FIELDS}
     if not all(scope.values()) or scope["candidate_username"] != handle:
@@ -606,6 +607,8 @@ def post_first_observation(opened, binding, handle, package, *, verified_view, a
     post = hashlib.sha256(":".join((intent["one_shot_nonce"], intent["fingerprint"],
                                     viewer["proof_hash"])).encode()).hexdigest()
     caption = caption_from_verified_view(xml, handle, package)
+    if caption_out is not None:
+        caption_out.append(caption)
     reason = "skip_already_liked" if already else (
         "skip_like_ack_unavailable" if caption else "skip_context_unavailable"
     )
@@ -644,25 +647,44 @@ def v2_visit(binding, ordering, lease, package, version):
             "visit": digest(stable["proof_hash"] + "|" + intent["intent_nonce"])}
 
 
-def begin_v2_like_read(visit, seen, xml, handle, package, pre, verification, worker):
-    """Read the independently committed observation once, without adding a wait to navigation."""
+def begin_v2_like_read(visit, seen, xml, handle, package, pre, verification, worker, *, observation, viewer):
+    """Offer the exact committed parent observation without waiting on navigation."""
     from ai_comment_physical import post_reference, submit_io
+    from follow_persistence_rpc import deterministic_action_id
     import supabase_client
 
     if (not visit or not seen.get("post") or seen.get("reason") != "skip_like_ack_unavailable"
             or pre.get("already_liked") is not False or pre.get("semantic_like_state") != "like"
-            or verification.get("liked_verified") is not True or not verification.get("verification_method")):
+            or verification.get("liked_verified") is not True or not verification.get("verification_method")
+            or not isinstance(observation, dict) or not isinstance(observation.get("observed_at"), str)
+            or not isinstance(observation.get("proof"), dict)):
         return None
-    post = post_reference(xml, package, handle)
-    if not post:
+    scope = seen["scope"]
+    generation = viewer.get("navigation_generation")
+    if not viewer.get("ai_comment_intent_nonce") or not generation or not viewer.get("proof_hash"):
         return None
-    claim = dict(visit, post=hashlib.sha256((package + "|" + post).encode()).hexdigest())
-    future = submit_io(lambda: supabase_client.call_rpc_once("ai_comment_open_like_v2",
-                       {"p_worker": worker, "p_claim": claim}, timeout_seconds=1))
+    expected = {
+        "account": scope["account_id"], "request": scope["request_id"], "run": scope["run_id"],
+        "session": scope["business_session_id"], "attempt": scope["attempt_id"], "ct": scope["source_target_id"],
+        "package": package, "action": deterministic_action_id(scope["account_id"], scope["run_id"], handle),
+        "visual": hashlib.sha256(scope["action_id"].encode()).hexdigest(),
+    }
+    parent_proof = {
+        "post": viewer["proof_hash"], "generation": str(generation), "stable": visit["stable"],
+        "ct": expected["ct"], "root": visit["root"], "worker": scope["worker_sha"],
+        "visual": scope["action_id"], "method": verification["verification_method"],
+    }
+    if any(visit.get(key) != value for key, value in expected.items()) or observation["proof"] != parent_proof:
+        return None
+    native_reference = post_reference(xml, package, handle)
+    media_hash = hashlib.sha256((package + "|" + native_reference).encode()).hexdigest() if native_reference else None
+    claim = dict(visit, post=media_hash)
+    future = submit_io(lambda: supabase_client.call_rpc_once("ai_comment_parent_like_v2",
+                       {"p_worker": worker, "p_claim": claim, "p_observation": observation}, timeout_seconds=1))
     return claim, future
 
 
-def decide_v2_open(pending, seen, xml, handle, package, deadline, execute=None):
+def decide_v2_open(pending, seen, xml, handle, package, deadline, execute=None, *, caption=""):
     """Keep contribution evidence even when the Like acknowledgement is late."""
     if pending is None:
         return None
@@ -673,7 +695,8 @@ def decide_v2_open(pending, seen, xml, handle, package, deadline, execute=None):
         response = future.result()
     except Exception:
         return None
-    if not isinstance(response, dict) or response.get("claim") != claim:
+    if (not isinstance(response, dict) or response.get("claim") != claim
+            or response.get("proof_source") != "follow60_parent_journal"):
         return None
     scope = {k: claim[k] for k in ("account", "request", "run", "ct", "action")}
     preview = response.get("preview")
@@ -687,13 +710,21 @@ def decide_v2_open(pending, seen, xml, handle, package, deadline, execute=None):
         seen["reason"] = "skip_budget" if exhausted else "skip_quota"
         seen["open"] = dict(seen["open"], at_ms=time.time_ns() // 1_000_000)
         return None
-    reason, detail = observe_committed_open_preview(future, scope, xml, handle, package, deadline)
+    # This caption was attributed on entry to the same visit. Reuse it within
+    # the bounded decision window and keep its text out of the observation.
+    started = time.monotonic_ns()
+    snapshot = Future()
+    snapshot.set_result(preview)
+    detail = {}
+    reason, _ = select_preview(snapshot, scope, caption, deadline, trace=detail)
     if reason in ("skip_binding", "skip_like_ack_mismatch", "skip_like_ack_unavailable"):
         return None
+    detail.setdefault("reason", reason)
+    detail["elapsed_ms"] = round((time.monotonic_ns() - started) / 1_000_000, 3)
     # The context belongs to the observation at the native tap, including on a SKIP.
     detail["open"] = dict(seen["open"], at_ms=time.time_ns() // 1_000_000)
     seen.update(detail)
-    if reason == "selected_preview" and execute is not None:
+    if reason == "selected_preview" and claim.get("post") and execute is not None:
         preview = response["preview"]
         versions = preview.get("publication_versions") or []
         if claim["version"] in versions:
@@ -719,7 +750,8 @@ def persist_v2_decision(pending, observation, worker):
             response = future.result()
         except Exception:
             return
-        if not isinstance(response, dict) or response.get("claim") != claim:
+        if (not isinstance(response, dict) or response.get("claim") != claim
+                or response.get("proof_source") != "follow60_parent_journal"):
             return
     decision = visit_decision_payload(observation)
     submit_io(lambda: call_rpc_once("record_ai_comment_visit_decision_v2",
