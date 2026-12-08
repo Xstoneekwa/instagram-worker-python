@@ -15,6 +15,13 @@ _LOOKUP_SLOT = threading.BoundedSemaphore(1)
 _TRACE_SLOT = threading.BoundedSemaphore(1)
 _FR = frozenset("le la les du des dans avec pour une notre nous cette sur est".split())
 _EN = frozenset("the this that with and for from our these your into are".split())
+_FR_LANGUAGE = _FR | frozenset(
+    "à chaque chez je mes quand quel quelle qui votre vos vous leurs sont août février juillet décembre fête".split()
+)
+_EN_LANGUAGE = _EN | frozenset(
+    "does he she they we you what when where which who would could should been were".split()
+)
+_UNCERTAIN_MEANING = frozenset("pas sans jamais aucun no not without never isn don".split())
 
 def begin_preview(scope, lookup):
     """One bounded read in flight. A late result never blocks the cycle or feeds another action."""
@@ -303,25 +310,36 @@ def _read_native_446_caption(feed, handle, prefix):
         # Exact visible links prove whole tags. A collapsed state elsewhere on
         # the post remains possible when there is no expander in the snapshot.
         completeness = "unknown"
+    elif len(labels) == 1 and _complete_caption(text):
+        # The proved caption slot can expose plain prose with only the author
+        # span. The visible body says nothing about the rest of the caption.
+        completeness = "unknown"
     else:
         return _NativeCaption("caption_spans_unproven")
     sufficiency, caption = _native_caption_content(text, labels[1:], completeness == "partial")
     return _NativeCaption("attributed", completeness, sufficiency, caption)
 
 
+def _caption_language(caption, tokens):
+    """Require two distinct language cues in prose and refuse mixed signals."""
+    vocabulary = set(tokens)
+    if not _UNCERTAIN_MEANING.isdisjoint(vocabulary):
+        return None, "skip_uncertain_meaning"
+    if "#" in caption:
+        vocabulary = set(words(_NATIVE_TAG.sub("", caption)))
+    fr, en = len(_FR_LANGUAGE & vocabulary), len(_EN_LANGUAGE & vocabulary)
+    if fr >= 2 and not en:
+        return "fr", None
+    if en >= 2 and not fr:
+        return "en", None
+    return None, "skip_language"
+
+
 def open_context(caption):
     if not caption:
         return {"context": "unavailable", "signal": None}
-    vocabulary = set(words(caption))
-    fr, en = len(_FR & vocabulary), len(_EN & vocabulary)
-    ambiguous = vocabulary.intersection(("pas", "sans", "jamais", "aucun", "no", "not", "without", "never", "isn", "don"))
-    signal = None
-    if not ambiguous:
-        if fr >= 2 and not en:
-            signal = "fr"
-        elif en >= 2 and not fr:
-            signal = "en"
-    return {"context": "attributed", "signal": signal}
+    language, _ = _caption_language(caption, words(caption))
+    return {"context": "attributed", "signal": language}
 
 
 def caption_from_verified_view(xml, handle, package, *, native_diagnostics=None):
@@ -405,16 +423,9 @@ def select_preview(future, expected, caption, deadline, *, trace=None):
             trace["reason"] = "skip_budget"
         return "skip_context_or_budget", None
     tokens = words(caption)
-    vocabulary = set(tokens)
-    fr,en = len(_FR & vocabulary),len(_EN & vocabulary)
-    if vocabulary.intersection(("pas", "sans", "jamais", "aucun", "no", "not", "without", "never", "isn", "don")):
-        return "skip_uncertain_meaning", None
-    if (fr>=2 and en==0):
-        language="fr"
-    elif (en>=2 and fr==0):
-        language="en"
-    else:
-        return "skip_language", None
+    language, language_refusal = _caption_language(caption, tokens)
+    if language_refusal is not None:
+        return language_refusal, None
     if trace is not None:
         trace["language"] = language
     entries,used = data.get("entries"),data.get("used")

@@ -97,6 +97,61 @@ class PreviewTests(unittest.TestCase):
         frame = ET.tostring(root, encoding="unicode")
         self.assertEqual(select(ready(), frame), ("selected_preview", FR["text"]))
 
+    def test_native_446_plain_caption_in_the_proved_post_footer(self):
+        for text, expected, state in (
+            ("Paris, 31 août 2025, fête de Lord Ganesh.", True, "prose"),
+            ("Merci.", False, "insufficient"),
+            ("#PaillageOrganique", False, "insufficient"),
+            ("Un jardin avec paillage organique…", False, "unassessed"),
+        ):
+            with self.subTest(text=text):
+                root, _, _, _, layout = native_446_fixture(text, partial=False)
+                layout.remove(layout[1])
+                diagnostics = {}
+                caption = premium.caption_from_verified_view(ET.tostring(root, encoding="unicode"), "cand", PACKAGE,
+                                                             native_diagnostics=diagnostics)
+                self.assertEqual(caption, text if expected else "")
+                self.assertEqual(diagnostics["completeness"], "unknown")
+                self.assertEqual(diagnostics["sufficiency"], state)
+
+        for defect in ("author", "reply", "unmatched_span"):
+            with self.subTest(defect=defect):
+                root, _, _, footer, layout = native_446_fixture("Un jardin avec paillage organique.", partial=False)
+                layout.remove(layout[1])
+                if defect == "author":
+                    layout[0].set("content-desc", "other")
+                elif defect == "reply":
+                    footer[0][0].set("resource-id", PACKAGE + ":id/row_comment_like")
+                else:
+                    ET.SubElement(layout, "node", {**layout[0].attrib, "content-desc": "another caption"})
+                self.assertFalse(premium.caption_from_verified_view(ET.tostring(root, encoding="unicode"), "cand", PACKAGE))
+
+    def test_contribution_and_selection_share_conservative_language_evidence(self):
+        for caption, language, refusal in (
+            ("Merci à tous mes auditeurs, à chaque ville et chaque pays", "fr", "skip_no_unambiguous_match"),
+            ("Paris, 31 août 2025, fête de Lord Ganesh.", "fr", "skip_no_unambiguous_match"),
+            ("What does December says?", "en", "skip_no_unambiguous_match"),
+            ("He took a constitution and kept one promise.", "en", "skip_no_unambiguous_match"),
+            ("Escolher uma professora de francês vai muito além de encontrar alguém", None, "skip_language"),
+            ("Cómo elegir una profesora de francés", None, "skip_language"),
+            ("Was macht den Garten gesund?", None, "skip_language"),
+            ("Merci à tous, what does December say?", None, "skip_language"),
+            ("À demain.", None, "skip_language"),
+            ("What does not belong here?", None, "skip_uncertain_meaning"),
+            ("#what #does", None, "skip_language"),
+        ):
+            with self.subTest(caption=caption):
+                trace = {}
+                verdict, text = premium.select_preview(ready(entries=[]), CTX, caption, time.monotonic() + 1, trace=trace)
+                self.assertEqual((verdict, text), (refusal, None))
+                self.assertEqual(trace.get("language"), language)
+                self.assertEqual(premium.open_context(caption)["signal"], language)
+                if language:
+                    self.assertEqual(trace["reason"], "skip_empty_bank")
+
+        self.assertEqual(select(ready(), fixture("Je vous conseille le paillage organique.")), ("selected_preview", FR["text"]))
+        self.assertEqual(select(ready(), fixture("What does organic mulch do?")), ("selected_preview", EN["text"]))
+
     def test_native_446_rejects_unproven_and_uninformative_context(self):
         def caption(tree):
             return premium.caption_from_verified_view(ET.tostring(tree, encoding="unicode"), "cand", PACKAGE)
