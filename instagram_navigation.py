@@ -63990,7 +63990,7 @@ def run_post_follow_post_likes_phase(
                         out["ai_comment_observed_post"] = seen["post"]
                         observe_post_first_comment(seen)
                         if comment_v2_visit and seen["reason"] == "skip_like_ack_unavailable":
-                            from ai_comment_premium import begin_v2_like_read, decide_v2_open
+                            from ai_comment_premium import begin_v2_like_read, decide_v2_before_back
 
                             visit, worker = comment_v2_visit
                             pending = begin_v2_like_read(
@@ -63998,14 +63998,40 @@ def run_post_follow_post_likes_phase(
                                 observation=out.get("verified_like_observation"), viewer=open_out["post_open_context_v1"],
                             )
                             if pending:
+                                import instagram_ui_profile_v1
+                                from cooperative_business_stop import parse_utc
+                                from follow_60s_canary import runtime_context
+
+                                viewer = open_out["post_open_context_v1"]
+                                generation = runtime_context()["ui_generation"]
+                                epoch = ui_continuity_v1.epoch()
+                                claim = pending[0]
+
+                                def still_open():
+                                    if device_action_latch.stop_requested():
+                                        return False
+                                    ui_continuity_v1.require_epoch(epoch, "ai_comment:before_post_back")
+                                    instagram_ui_profile_v1.check_device(d)
+                                    binding = instagram_ui_profile_v1.snapshot() or {}
+                                    return (
+                                        binding.get("lease_id") == claim["lease"]
+                                        and binding.get("package") == pkg
+                                        and runtime_context()["ui_generation"] == generation
+                                        and open_out.get("post_open_context_v1") is viewer
+                                        and viewer.get("post_identity_confirmed") is True
+                                    )
+
                                 def before_post_back():
                                     if device_action_latch.stop_requested():
                                         return False
                                     remaining = budget_s - (time.perf_counter() - t_all)
-                                    deadline = time.monotonic() + min(0.002, remaining)
+                                    business_deadline = parse_utc(os.getenv("BUSINESS_ACTION_DEADLINE"))
+                                    if business_deadline is not None:
+                                        remaining = min(remaining, business_deadline.timestamp() - time.time())
+                                    deadline = time.monotonic() + remaining
                                     try:
-                                        result = decide_v2_open(
-                                            pending, seen, caption_xml, cand, pkg, deadline, comment_execution,
+                                        result = decide_v2_before_back(
+                                            pending, seen, caption_xml, cand, pkg, deadline, still_open, comment_execution,
                                             caption=caption_out[0],
                                         )
                                     except Exception:

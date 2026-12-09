@@ -74,6 +74,51 @@ def native_446_fixture(text="Le paillage organique dans les jardins. Une locali"
 
 
 class PreviewTests(unittest.TestCase):
+    def test_native_446_spaced_ellipsis_preserves_only_the_proven_prefix(self):
+        for text, expected in (
+            ("Le cerf d'une vie.... 1er de ca longue carrière ........", "Le cerf d'une vie.... 1er de ca longue"),
+            ("Les week-ends ajaccien bien entourés ....", "Les week-ends ajaccien bien"),
+        ):
+            with self.subTest(text=text):
+                root, _, _, _, layout = native_446_fixture(text, partial=False)
+                layout.remove(layout[1])
+                frame = ET.tostring(root, encoding="unicode")
+                self.assertFalse(premium.caption_from_verified_view(frame, "cand", PACKAGE))
+                diagnostics = {}
+                caption = premium.caption_from_verified_view(frame, "cand", PACKAGE, native_diagnostics=diagnostics,
+                                                             allow_spaced_ellipsis=True)
+                self.assertEqual(caption, expected)
+                self.assertEqual(diagnostics, dict(attribution="attributed", completeness="partial", sufficiency="prose"))
+                layout[0].set("content-desc", "neighbor")
+                self.assertFalse(premium.caption_from_verified_view(ET.tostring(root, encoding="unicode"), "cand", PACKAGE,
+                                                                  allow_spaced_ellipsis=True))
+
+    def test_compact_language_phrases_share_the_editorial_threshold(self):
+        for caption, expected in (
+            ("✨ Grossesse & pilosité : une solution existe.", "fr"),
+            ("Rebelote et 10 de der ! ..️....", "fr"),
+            ("L’ EAU CALME\nLA PLUIE", "fr"),
+            ("Ma petite dernière ..", "fr"),
+            ("Bucket list, Jackson done ..", "en"),
+            ("Strength Training — Hana’my Studio✨", "en"),
+            ("Éva Luna Beach Villa | Maha", None),
+            ("Super sangre barcelonesa ....\nTQ mamie Violeta ♥️", None),
+            ("Strength coach, training", None),
+            ("Strength Training et la pluie", None),
+            ("Bucket list, petite dernière", None),
+            ("#strength #training", None),
+            ("No strength training", None),
+        ):
+            with self.subTest(caption=caption):
+                trace = {}
+                verdict, _ = premium.select_preview(ready(entries=[]), CTX, caption, time.monotonic() + 1, trace=trace)
+                self.assertEqual(trace.get("language"), expected)
+                self.assertEqual(premium.open_context(caption)["signal"], expected)
+                if expected:
+                    self.assertEqual(trace["reason"], "skip_empty_bank")
+                else:
+                    self.assertIn(verdict, ("skip_language", "skip_uncertain_meaning"))
+
     def test_native_446_partial_and_independently_verified_hashtag(self):
         root, _, _, _, _ = native_446_fixture()
         frame = ET.tostring(root, encoding="unicode")

@@ -1,7 +1,7 @@
 """Dormant local selection from a committed Like and the verified open post."""
 from __future__ import annotations
 
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 import re
 import hashlib
 from uuid import UUID
@@ -22,6 +22,11 @@ _EN_LANGUAGE = _EN | frozenset(
     "does he she they we you what when where which who would could should been were".split()
 )
 _UNCERTAIN_MEANING = frozenset("pas sans jamais aucun no not without never isn don".split())
+_FR_LANGUAGE_PHRASES = (
+    ("grossesse", "pilosité"), ("rebelote", "et", "10", "de", "der"),
+    ("eau", "calme"), ("petite", "dernière"),
+)
+_EN_LANGUAGE_PHRASES = (("bucket", "list"), ("strength", "training"))
 
 def begin_preview(scope, lookup):
     """One bounded read in flight. A late result never blocks the cycle or feeds another action."""
@@ -155,6 +160,7 @@ _POST_DATE = re.compile(
     r"(?: \d{4})?|\d+ (?:seconds?|minutes?|hours?|days?|weeks?) ago)(?:\s*•\s*See translation)?"
 )
 _CAPTION_MORE = re.compile(r"(?:…|\.{3})\s*more$")
+_CAPTION_VISIBLE_PREFIX = re.compile(r"\s+(?:…+|\.{3,})$")
 _NATIVE_TAG = re.compile(r"(?<![\w#])#[\w]+")
 _GENERIC_TERMS = frozenset(
     "about also alors bien bon bonne c ce ces comment comme de des done elle encore et for good great hello ici il ils instagram je just la le les like love mais me merci moi more my nice ok oui photo pl please plus post pour que qui real reel reels salut she so some such super there they toi too top très tu un une very viral voilà vous what when wow you fyp follow followme explore explorepage instagood picoftheday photooftheday tbt trend trending likeforlike likes like4like followforfollow follow4follow beautiful amazing cool content".split()
@@ -209,7 +215,7 @@ def _native_caption_content(text, spans, partial):
     return "insufficient", ""
 
 
-def _read_native_446_caption(feed, handle, prefix):
+def _read_native_446_caption(feed, handle, prefix, *, allow_spaced_ellipsis=False):
     """Read the first contiguous Posts group in the verified 446 hierarchy."""
     def named(node, resource):
         return [child for child in node.iter("node") if child.get("resource-id") == prefix + resource]
@@ -314,6 +320,9 @@ def _read_native_446_caption(feed, handle, prefix):
         # The proved caption slot can expose plain prose with only the author
         # span. The visible body says nothing about the rest of the caption.
         completeness = "unknown"
+    elif allow_spaced_ellipsis and len(labels) == 1 and (suffix := _CAPTION_VISIBLE_PREFIX.search(text)):
+        text = text[:suffix.start()]
+        completeness = "partial"
     else:
         return _NativeCaption("caption_spans_unproven")
     sufficiency, caption = _native_caption_content(text, labels[1:], completeness == "partial")
@@ -326,11 +335,20 @@ def _caption_language(caption, tokens):
     if not _UNCERTAIN_MEANING.isdisjoint(vocabulary):
         return None, "skip_uncertain_meaning"
     if "#" in caption:
-        vocabulary = set(words(_NATIVE_TAG.sub("", caption)))
+        tokens = words(_NATIVE_TAG.sub("", caption))
+        vocabulary = set(tokens)
     fr, en = len(_FR_LANGUAGE & vocabulary), len(_EN_LANGUAGE & vocabulary)
     if fr >= 2 and not en:
         return "fr", None
     if en >= 2 and not fr:
+        return "en", None
+    # These expressions each supply two distinct cues. Their individual
+    # words do not expand the general vocabulary or count in hashtags.
+    phrase_fr = any(has_phrase(tokens, phrase) for phrase in _FR_LANGUAGE_PHRASES)
+    phrase_en = any(has_phrase(tokens, phrase) for phrase in _EN_LANGUAGE_PHRASES)
+    if phrase_fr and not (en or phrase_en):
+        return "fr", None
+    if phrase_en and not (fr or phrase_fr):
         return "en", None
     return None, "skip_language"
 
@@ -342,7 +360,7 @@ def open_context(caption):
     return {"context": "attributed", "signal": language}
 
 
-def caption_from_verified_view(xml, handle, package, *, native_diagnostics=None):
+def caption_from_verified_view(xml, handle, package, *, native_diagnostics=None, allow_spaced_ellipsis=False):
     """Read only the already verified XML snapshot. Require one visible attributed caption."""
     if not isinstance(xml, str) or not xml or len(xml) > 128000 or "<!" in xml or not handle or not package:
         return ""
@@ -374,7 +392,7 @@ def caption_from_verified_view(xml, handle, package, *, native_diagnostics=None)
             comment_overlay = any(node.get("class") == "android.widget.EditText" or
                                   node.get("resource-id") == prefix + "layout_comment_thread_post_button"
                                   for node in root.iter("node"))
-            result = (_read_native_446_caption(native[0], handle, prefix)
+            result = (_read_native_446_caption(native[0], handle, prefix, allow_spaced_ellipsis=allow_spaced_ellipsis)
                       if len(native) == len(titles) == 1 and titles[0].get("text") == "Posts" and not comment_overlay
                       else _NativeCaption("posts_surface_unproven"))
             if native_diagnostics is not None:
@@ -500,7 +518,7 @@ def select_verified_preview(future, scope, xml, handle, package, deadline, *, fr
         return "skip_binding", None
     if time.monotonic() >= deadline:
         return "skip_budget", None
-    caption = caption_from_verified_view(xml, handle, package)
+    caption = caption_from_verified_view(xml, handle, package, allow_spaced_ellipsis=True)
     return select_preview(future, scope, caption, deadline, trace=trace)
 
 
@@ -527,7 +545,7 @@ def observe_committed_open_preview(receipt, scope, xml, handle, package, deadlin
     trace.setdefault("reason", reason)
     trace["elapsed_ms"] = round((time.monotonic_ns() - started) / 1_000_000, 3)
     unbound = reason in {"skip_binding", "skip_like_ack_unavailable", "skip_like_ack_mismatch", "skip_first_post_unproven"}
-    caption = "" if unbound else caption_from_verified_view(xml, handle, package)
+    caption = "" if unbound else caption_from_verified_view(xml, handle, package, allow_spaced_ellipsis=True)
     trace["open"] = {**open_context(caption), "at_ms": time.time_ns() // 1_000_000}
     if on_selected is not None and reason == "selected_preview" and wording:
         trace["execution"] = on_selected(wording, trace)
@@ -559,7 +577,7 @@ def fallback_work(binding, follow):
 
 def fallback_open_trace(xml, handle, package, first_proven):
     """A V1 selection can contribute an attributed context, with no right to send."""
-    caption = caption_from_verified_view(xml, handle, package) if first_proven else ""
+    caption = caption_from_verified_view(xml, handle, package, allow_spaced_ellipsis=True) if first_proven else ""
     return {"reason": "skip_follow60_v1_fallback",
             "open": {**open_context(caption), "at_ms": time.time_ns() // 1_000_000}}
 
@@ -617,7 +635,9 @@ def post_first_observation(opened, binding, handle, package, *, verified_view, a
         return None if already else {"scope": scope, "post": "", "reason": "skip_first_post_unproven"}
     post = hashlib.sha256(":".join((intent["one_shot_nonce"], intent["fingerprint"],
                                     viewer["proof_hash"])).encode()).hexdigest()
-    caption = caption_from_verified_view(xml, handle, package)
+    # Context can use the visible prefix. The default reader used by the
+    # independent media reference retains its original evidence requirements.
+    caption = caption_from_verified_view(xml, handle, package, allow_spaced_ellipsis=True)
     if caption_out is not None:
         caption_out.append(caption)
     reason = "skip_already_liked" if already else (
@@ -742,6 +762,34 @@ def decide_v2_open(pending, seen, xml, handle, package, deadline, execute=None, 
             entry = preview["entries"][detail["bank_index"]]
             return execute(scope, detail, entry["text"], versions, xml, handle, claim)
     return None
+
+
+def decide_v2_before_back(pending, seen, xml, handle, package, deadline, still_open, execute=None, *, caption=""):
+    """Allow a pending admission a bounded window owned by this visit."""
+    if pending is None or pending[1] is None:
+        return None
+    _, future = pending
+    now = time.monotonic()
+    selection_seconds = 0.002
+    if not still_open():
+        return "hold_execution_unverified"
+    if not future.done():
+        wait_deadline = min(now + 0.068, deadline - selection_seconds)
+        remaining = wait_deadline - time.monotonic()
+        while remaining > 0:
+            wait((future,), timeout=min(remaining, 0.008))
+            if not still_open():
+                return "hold_execution_unverified"
+            ready = future.done()
+            remaining = wait_deadline - time.monotonic()
+            if ready and remaining > 0:
+                break
+        else:
+            return None
+    return decide_v2_open(
+        pending, seen, xml, handle, package, min(deadline, time.monotonic() + selection_seconds),
+        execute, caption=caption,
+    )
 
 
 def visit_decision_payload(observation):

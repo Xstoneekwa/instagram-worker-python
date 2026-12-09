@@ -6,7 +6,9 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from ai_comment_premium import _STAGE_FIELDS, begin_v2_like_read, decide_v2_open, fallback_work, post_first_work, stage_key
+from ai_comment_premium import (
+    _STAGE_FIELDS, begin_v2_like_read, decide_v2_before_back, decide_v2_open, fallback_work, post_first_work, stage_key,
+)
 from follow60_business_session_binding_v1 import create_mainline_business_session_binding, build_candidate_stage_binding
 from follow60_ordering_v2_behavioral_canary_v1 import build_mainline_ordering_v2_binding
 from follow_persistence_intent import MUTATION_INTENT_SCHEMA
@@ -14,6 +16,72 @@ from follow_persistence_rpc import deterministic_action_id
 
 
 class MainlinePostFirstJoinTests(TestCase):
+    def test_before_back_only_waits_for_a_pending_admission_within_the_remaining_budget(self):
+        for arrival, budget, scheduling_overrun, expected_wait, consumed in (
+            (0, 1, 0, 0, True),
+            (0.021, 1, 0, 0.021, True),
+            (0.062, 1, 0, 0.062, True),
+            (0.070, 1, 0, 0.068, False),
+            (0.020, 0.012, 0, 0.010, False),
+            (0.021, 0.001, 0, 0, False),
+            (0.062, 1, 0.070, 0.070, False),
+        ):
+            with self.subTest(arrival=arrival, budget=budget, scheduling_overrun=scheduling_overrun):
+                clock = 0.0
+                future = Future()
+                if not arrival:
+                    future.set_result({})
+
+                def wake(futures, timeout):
+                    nonlocal clock
+                    self.assertEqual(futures, (future,))
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 0.008)
+                    clock = max(min(clock + timeout, arrival), scheduling_overrun)
+                    if clock >= arrival:
+                        future.set_result({})
+
+                with patch("ai_comment_premium.time.monotonic", side_effect=lambda: clock), \
+                     patch("ai_comment_premium.wait", side_effect=wake), \
+                     patch("ai_comment_premium.decide_v2_open") as decide:
+                    pending = ({}, future)
+                    decide_v2_before_back(pending, {}, "xml", "actor", "pkg", budget, lambda: True)
+                    self.assertAlmostEqual(clock, expected_wait)
+                    self.assertEqual(decide.call_count, int(consumed))
+                    if consumed:
+                        self.assertEqual(decide.call_args.args[0], pending)
+                        self.assertAlmostEqual(decide.call_args.args[5], clock + 0.002)
+                    else:
+                        if not future.done():
+                            future.set_result({})  # Response after the caller's first Back.
+                        decide.assert_not_called()
+
+    def test_before_back_discards_result_when_visit_is_invalidated(self):
+        for cause in ("stop", "lease_lost", "surface_replaced", "generation_changed"):
+            with self.subTest(cause=cause):
+                future = Future()
+                guards = Mock(side_effect=[True, False])
+
+                def invalidate(*args, **kwargs):
+                    future.set_result({})
+
+                with patch("ai_comment_premium.wait", side_effect=invalidate), \
+                     patch("ai_comment_premium.decide_v2_open") as decide:
+                    self.assertEqual(decide_v2_before_back(({}, future), {}, "xml", "actor", "pkg",
+                                                           time.monotonic() + 1, guards),
+                                     "hold_execution_unverified")
+                    decide.assert_not_called()
+
+    def test_before_back_without_admission_does_not_wait(self):
+        guard, sender = Mock(), Mock()
+        with patch("ai_comment_premium.wait") as wait:
+            for pending in (None, ({}, None)):
+                self.assertIsNone(decide_v2_before_back(pending, {}, "xml", "actor", "pkg",
+                                                        time.monotonic() + 1, guard, sender))
+        guard.assert_not_called()
+        wait.assert_not_called()
+        sender.assert_not_called()
+
     def test_both_producers_and_strict_durable_identity(self):
         account, run, request, session, target = (str(uuid4()) for _ in range(5))
         args = dict(account_id=account, run_id=run, request_id=request,
