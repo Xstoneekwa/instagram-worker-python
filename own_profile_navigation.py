@@ -25,8 +25,10 @@ from instagram_login_ui_probe import extract_login_screen_signals_from_hierarchy
 from instagram_navigation import (
     PROFILE_HEADER_FOLLOWERS_STACKED_FAMILIAR_RID,
     _collect_profile_stats_band_texts,
+    _detect_own_unified_followers_list_from_hierarchy_xml,
     _followers_profile_tabs_visible,
     _normalize_handle,
+    _parse_ui_bounds_str,
     _tap_profile_followers_stat,
     detect_followers_list_screen,
     followers_session_list_committed_open_for,
@@ -385,7 +387,48 @@ def _own_profile_xml_package_proved(hierarchy: str, package: str) -> bool:
     return package in packages and packages <= {package, "com.android.systemui"}
 
 
-def _tap_handoff_profile_tab(d: u2.Device, package: str, expected: str) -> bool:
+def _h3_recovery_nodes(xml: str, package: str) -> list[ET.Element]:
+    nodes = list(ET.fromstring(xml).iter("node"))
+    empty_chrome = {f"{package}:id/{name}" for name in (
+        "modal_container", "overlay_layout_container", "bottom_sheet_camera_container",
+    )}
+    for node in nodes:
+        resource_id = node.get("resource-id", "")
+        if resource_id in empty_chrome:
+            if len(node) or node.get("clickable") == "true" or node.get("text") or node.get("content-desc"):
+                return []
+        elif ("dialog" in node.get("class", "").casefold()
+              or any(marker in resource_id.casefold() for marker in (
+                  "bottom_sheet", "dialog", "modal", "notification_shade", "notification_panel",
+              ))):
+            return []
+    return nodes
+
+
+def _h3_back_source_title(nodes: list[ET.Element], package: str, navigation_ids: tuple[str, ...]) -> str:
+    """Prove the visible Back control and a unique header on a nested surface."""
+    ids = {f"{package}:id/{name}" for name in navigation_ids}
+    if any(n.get("resource-id") in ids for n in nodes):
+        return ""
+    clone_nodes = [n for n in nodes if n.get("package") == package]
+    back = [n for n in clone_nodes if n.get("resource-id") == f"{package}:id/action_bar_button_back"]
+    titles = [n for n in clone_nodes if n.get("resource-id") == f"{package}:id/action_bar_title"]
+    if len(back) != 1 or len(titles) != 1:
+        return ""
+    button = back[0]
+    bounds = _parse_ui_bounds_str(button.get("bounds"))
+    if (button.get("enabled") != "true" or button.get("clickable") != "true"
+            or button.get("visible-to-user") == "false" or titles[0].get("visible-to-user") == "false"
+            or not bounds or bounds["left"] < 0 or bounds["top"] < 0):
+        return ""
+    title = str(titles[0].get("text") or titles[0].get("content-desc") or "").strip()
+    return _normalize_handle(title) if _looks_like_profile_handle(title) else ""
+
+
+def _tap_handoff_profile_tab(
+    d: u2.Device, package: str, expected: str,
+    *, h3_recovery_blocker: Callable[[], str] | None = None,
+) -> bool:
     """Select the clone's actual tab in the same fresh hierarchy used for admission."""
     import device_action_latch
     from uiautomator2.xpath import PageSource
@@ -406,7 +449,20 @@ def _tap_handoff_profile_tab(d: u2.Device, package: str, expected: str) -> bool:
     label = " or ".join(f"@{attr}='{value}'" for attr in ("content-desc", "text")
                         for value in ("Profile", "Profil"))
     scoped = f"{bar}//*[{package_predicate} and ({label} or {ids(('profile_avatar',))})]"
-    for attempt in range(2):
+    returns = 0
+    parent = ""
+    recovery_deadline = 0.0
+
+    def recovery_allows_dispatch() -> bool:
+        reason = h3_recovery_blocker() if h3_recovery_blocker is not None else "recovery_disabled"
+        if not reason and time.monotonic() >= recovery_deadline:
+            reason = "navigation_budget_exhausted"
+        if reason:
+            log("info", "h3_followers_recovery_blocked", reason=reason, back_count=returns)
+        return not reason
+
+    # One existing education dismissal, up to two guarded Returns and a final observation.
+    for attempt in range(4):
         epoch = ui_continuity_v1.observe("h3_profile_tab:source")
         xml = _dump_fresh_hierarchy(d)
         if not _own_profile_xml_package_proved(xml, package) or not verify_app_foreground(d, package):
@@ -427,22 +483,63 @@ def _tap_handoff_profile_tab(d: u2.Device, package: str, expected: str) -> bool:
             if not dismiss_navigation_education_prompt_once(d, hierarchy_xml=xml, expected_package_name=package).dismissed:
                 return False
             continue
-        if not hierarchy_proves_expected_instagram_foreground(xml, package) and verdict not in {
+        recovery_nodes = _h3_recovery_nodes(xml, package) if returns else None
+        if returns and (not recovery_nodes or any(
+            node.get("resource-id") in {
+                f"{package}:id/unified_follow_list_tab_layout",
+                f"{package}:id/follow_list_container",
+            } for node in recovery_nodes
+        )):
+            return False
+        admitted = hierarchy_proves_expected_instagram_foreground(xml, package) or verdict in {
             OwnProfileNavigationOutcome.HOME_FEED, OwnProfileNavigationOutcome.PROFILE_OPENED,
-        }:
+        }
+        matches = []
+        if admitted:
+            source = PageSource(xml)
+            matches = d.xpath(tab).all(source=source) or d.xpath(scoped).all(source=source)
+        if returns == 1 and verdict is OwnProfileNavigationOutcome.PROFILE_OPENED:
+            if _normalize_handle(evidence["action_bar_title"]) not in {parent, _normalize_handle(expected)}:
+                return False
+        if len(matches) == 1:
+            node = matches[0]
+            x1, y1, x2, y2 = node.bounds
+            if x1 < 0 or y1 < 0 or x2 <= x1 or y2 <= y1 or node.attrib.get("enabled") == "false":
+                return False
+            if returns and not recovery_allows_dispatch():
+                return False
+            ui_continuity_v1.require_epoch(epoch, "h3_profile_tab:dispatch")
+            device_action_latch.assert_device_action_allowed("h3_profile_tab:dispatch")
+            node.click()
+            return True
+        if matches or h3_recovery_blocker is None or returns >= 2:
             return False
-        source = PageSource(xml)
-        matches = d.xpath(tab).all(source=source) or d.xpath(scoped).all(source=source)
-        if len(matches) != 1:
+        if recovery_nodes is None:
+            recovery_nodes = _h3_recovery_nodes(xml, package)
+        title = _h3_back_source_title(recovery_nodes, package, bar_ids + _PROFILE_TAB_RID_SUFFIXES)
+        if not title:
             return False
-        node = matches[0]
-        x1, y1, x2, y2 = node.bounds
-        if x1 < 0 or y1 < 0 or x2 <= x1 or y2 <= y1 or node.attrib.get("enabled") == "false":
+        followers = _detect_own_unified_followers_list_from_hierarchy_xml(
+            xml, source_profile_username=title,
+        )
+        if returns == 0:
+            if (admitted or title == _normalize_handle(expected) or not followers["detected"]
+                    or _normalize_handle(followers["action_bar_title"]) != title):
+                return False
+            parent = title
+            recovery_deadline = time.monotonic() + min(2.5, float(config.BACK_TO_SEARCH_MAX_WAIT_S))
+        elif (followers["has_tab_layout"] or followers["follow_list_container_present"]
+              or title != parent or verdict is not OwnProfileNavigationOutcome.PROFILE_OPENED
+              or not evidence["profile_structure_present"] or evidence.get("loading_present")
+              or _normalize_handle(evidence["action_bar_title"]) != parent):
             return False
-        ui_continuity_v1.require_epoch(epoch, "h3_profile_tab:dispatch")
-        device_action_latch.assert_device_action_allowed("h3_profile_tab:dispatch")
-        node.click()
-        return True
+        if not recovery_allows_dispatch():
+            return False
+        ui_continuity_v1.require_epoch(epoch, "h3_profile_tab:followers_back")
+        device_action_latch.assert_device_action_allowed("h3_profile_tab:followers_back")
+        d.press("back")
+        returns += 1
+        log("info", "h3_followers_recovery_back_dispatched", back_count=returns)
     return False
 
 
@@ -453,6 +550,7 @@ def navigate_to_own_profile_from_bottom_nav(
     expected_username: str = "",
     strict_handoff: bool = False,
     on_first_refusal: Callable[[OwnProfileNavigationResult], bool | None] | None = None,
+    h3_recovery_blocker: Callable[[], str] | None = None,
 ) -> OwnProfileNavigationResult:
     """Click own profile and return a bounded, fresh destination verdict."""
     log("info", "welcome_baseline_own_profile_open_started")
@@ -497,7 +595,7 @@ def navigate_to_own_profile_from_bottom_nav(
     clicked = False
     click_name = ""
     if strict_handoff:
-        clicked = _tap_handoff_profile_tab(d, pkg, expected_username)
+        clicked = _tap_handoff_profile_tab(d, pkg, expected_username, h3_recovery_blocker=h3_recovery_blocker)
         click_name = "h3_package_bound_profile_tab" if clicked else ""
     else:
         for suffix in _PROFILE_TAB_RID_SUFFIXES:
@@ -688,6 +786,7 @@ def open_own_profile_from_bottom_nav(
     expected_package_name: str | None = None,
     expected_username: str = "",
     strict_handoff: bool = False,
+    h3_recovery_blocker: Callable[[], str] | None = None,
 ) -> bool:
     """Compatibility wrapper that is true only after own-profile destination proof."""
     return navigate_to_own_profile_from_bottom_nav(
@@ -695,6 +794,7 @@ def open_own_profile_from_bottom_nav(
         expected_package_name=expected_package_name,
         expected_username=expected_username,
         strict_handoff=strict_handoff,
+        h3_recovery_blocker=h3_recovery_blocker,
     ).ok
 
 

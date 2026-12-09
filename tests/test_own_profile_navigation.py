@@ -395,5 +395,146 @@ class H3BottomTabTests(unittest.TestCase):
                 self.assertEqual(device.click.call_count, int(expected))
 
 
+class H3FollowersBackTests(unittest.TestCase):
+    package = H3BottomTabTests.package
+    bar = H3BottomTabTests.bar
+    ready = H3BottomTabTests.ready
+    device = H3BottomTabTests.device
+    # These scripted surfaces exercise transitions independently of a phone.
+    back = '<node package="com.instagram.android" resource-id="com.instagram.android:id/action_bar_button_back" bounds="[0,30][60,80]" clickable="true" enabled="true"/>'
+    ct_title = '<node package="com.instagram.android" resource-id="com.instagram.android:id/action_bar_title" text="source_ct"/>'
+    followers = (
+        '<hierarchy>' + back + ct_title
+        + '<node package="com.instagram.android" resource-id="com.instagram.android:id/unified_follow_list_tab_layout">'
+          '<node package="com.instagram.android" text="197 followers" selected="true"/></node>'
+          '<node package="com.instagram.android" resource-id="com.instagram.android:id/follow_list_username" text="member"/>'
+          '</hierarchy>'
+    )
+    parent = '<hierarchy>' + back + ct_title + '<node package="com.instagram.android" resource-id="com.instagram.android:id/profile_header"/></hierarchy>'
+    home = "<hierarchy>" + H3BottomTabTests.bar + "</hierarchy>"
+    modal = '<node package="com.instagram.android" resource-id="com.instagram.android:id/bottom_sheet_container"/>'
+
+    def run_back(self, device, blocker, *, package=None):
+        with patch.object(nav, "verify_app_foreground", return_value=True), patch.object(nav.time, "sleep") as waits:
+            result = nav.open_own_profile_from_bottom_nav(
+                device, expected_package_name=package or self.package, expected_username="expected",
+                strict_handoff=True, h3_recovery_blocker=blocker,
+            )
+        return result, waits
+
+    def test_h3_nominal_keeps_two_reads_one_tap_and_existing_settle(self):
+        for package in ("com.instagram.android", "com.instagram.androig"):
+            with self.subTest(package=package):
+                device = self.device(*(xml.replace(self.package, package) for xml in (self.home, self.ready)))
+                blocker = MagicMock()
+                result, waits = self.run_back(device, blocker, package=package)
+                self.assertTrue(result)
+                self.assertEqual(device.dumps, 2)
+                device.click.assert_called_once_with(450, 950)
+                device.press.assert_not_called()
+                blocker.assert_not_called()
+                waits.assert_called_once()
+
+    def test_h3_safe_surface_can_be_recovered_in_one_return(self):
+        for package in ("com.instagram.android", "com.instagram.androig"):
+            with self.subTest(package=package):
+                device = self.device(*(xml.replace(self.package, package)
+                                      for xml in (self.followers, self.home, self.ready)))
+                result, waits = self.run_back(device, lambda: "", package=package)
+                self.assertTrue(result)
+                self.assertEqual(device.dumps, 3)
+                device.press.assert_called_once_with("back")
+                device.click.assert_called_once_with(450, 950)
+                waits.assert_called_once()
+
+    def test_h3_second_return_requires_proven_exact_parent(self):
+        device = self.device(self.followers, self.parent, self.home, self.ready)
+        result, waits = self.run_back(device, lambda: "")
+        self.assertTrue(result)
+        self.assertEqual(device.dumps, 4)
+        self.assertEqual([args.args for args in device.press.call_args_list], [("back",), ("back",)])
+        device.click.assert_called_once_with(450, 950)
+        waits.assert_called_once()
+
+    def test_h3_unsafe_or_nonprogressing_return_surface_stops(self):
+        for xml in (
+            self.followers,
+            self.followers.replace("</hierarchy>", self.bar + "</hierarchy>"),
+            self.parent.replace("source_ct", "foreign"),
+            self.parent.replace(self.ct_title, self.ct_title * 2),
+            self.parent.replace("profile_header", "other_surface"),
+            self.parent.replace("</hierarchy>", self.modal + "</hierarchy>"),
+            "<hierarchy>" + self.bar * 2 + "</hierarchy>",
+            self.home.replace("</hierarchy>", self.modal + "</hierarchy>"),
+        ):
+            with self.subTest(xml=xml):
+                device = self.device(self.followers, xml)
+                result, waits = self.run_back(device, lambda: "")
+                self.assertFalse(result)
+                device.press.assert_called_once_with("back")
+                device.click.assert_not_called()
+                waits.assert_not_called()
+
+    def test_h3_unproved_followers_source_never_returns(self):
+        for xml in (
+            self.followers.replace('selected="true"', 'selected="false"'),
+            self.followers.replace(self.back, self.back * 2),
+            self.followers.replace(self.ct_title, self.ct_title * 2),
+            self.followers.replace('clickable="true"', 'clickable="false"'),
+            self.followers.replace("</hierarchy>", self.modal + "</hierarchy>"),
+            self.followers.replace("source_ct", "expected"),
+            self.followers.replace(self.package, "other.package"),
+        ):
+            with self.subTest(xml=xml):
+                device = self.device(xml)
+                blocker = MagicMock()
+                result, _ = self.run_back(device, blocker)
+                self.assertFalse(result)
+                self.assertEqual(device.dumps, 1)
+                device.press.assert_not_called()
+                device.click.assert_not_called()
+                blocker.assert_not_called()
+
+    def test_h3_binding_loss_blocks_each_recovery_dispatch(self):
+        for blockers, surfaces, backs in (
+            (["device_lease_unproved"], [self.followers], 0),
+            (["", "device_lease_unproved"], [self.followers, self.parent], 1),
+            (["", "device_lease_unproved"], [self.followers, self.home], 1),
+        ):
+            with self.subTest(surfaces=len(surfaces), backs=backs):
+                device = self.device(*surfaces)
+                result, _ = self.run_back(device, MagicMock(side_effect=blockers))
+                self.assertFalse(result)
+                self.assertEqual(device.press.call_count, backs)
+                device.click.assert_not_called()
+
+    def test_h3_dispatcher_stop_between_returns_blocks_the_next_back(self):
+        import device_action_latch as latch
+
+        device = self.device(self.followers, self.parent)
+        latch.configure(enabled=True, account_id="account", run_id="run")
+        self.addCleanup(latch.configure, enabled=False, account_id="", run_id="")
+        device.press.side_effect = lambda _: latch.request_stop(reason="device_lock_generation_lost")
+        with self.assertRaises(latch.DeviceActionBlocked):
+            self.run_back(device, lambda: "")
+        device.press.assert_called_once_with("back")
+        device.click.assert_not_called()
+
+    def test_h3_late_surface_cannot_authorize_another_gesture(self):
+        device = self.device(self.followers, self.home)
+        with patch.object(nav.time, "monotonic", side_effect=[0.0, 0.1, 2.6]):
+            result, _ = self.run_back(device, lambda: "")
+        self.assertFalse(result)
+        device.press.assert_called_once_with("back")
+        device.click.assert_not_called()
+
+    def test_h3_recovered_tab_still_requires_own_destination(self):
+        device = self.device(self.followers, self.home, self.ready.replace("expected", "wrong"))
+        result, _ = self.run_back(device, lambda: "")
+        self.assertFalse(result)
+        device.press.assert_called_once_with("back")
+        device.click.assert_called_once_with(450, 950)
+
+
 if __name__ == "__main__":
     unittest.main()

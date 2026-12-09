@@ -56,6 +56,7 @@ from unfollow_ui_coverage_policy import (
 )
 from cooperative_business_stop import (
     StopContext,
+    action_start_allowed,
     acknowledge_stop,
     clear_intent_and_ack,
     follow_handoff_deadline,
@@ -3795,6 +3796,9 @@ def _prepare_follow_to_unfollow_probe_surface(
     account_username: str,
     run_id: str | None,
     strict_handoff: bool = False,
+    request_id: str | None = None,
+    business_action_deadline: str | None = None,
+    outreach_reserve_seconds: int = 0,
 ) -> dict[str, Any]:
     """
     Follow -> Unfollow handoff surface prep shared by H2 probe and H3 real.
@@ -3859,6 +3863,37 @@ def _prepare_follow_to_unfollow_probe_surface(
         current_package=out["current_package"] or None,
     )
 
+    recovery_binding = None
+
+    def h3_recovery_blocker() -> str:
+        from instagram_ui_profile_v1 import check_device, snapshot
+
+        nonlocal recovery_binding
+        binding = snapshot()
+        # The Dispatcher renews this exact lease and signals the existing action
+        # latch upon loss. The local admitted binding must survive each dispatch.
+        if (not binding or not request_id or not run_id or not binding.get("lease_id")
+                or (binding.get("account_id"), binding.get("request_id"), binding.get("run_id"), binding.get("package"))
+                != (aid, request_id, run_id, pkg)
+                or recovery_binding is not None and binding != recovery_binding):
+            return "device_lease_unproved"
+        check_device(d)
+        recovery_binding = binding
+        if read_stop(StopContext.from_env()):
+            return "cooperative_stop"
+        deadline = business_action_deadline or resolve_business_action_deadline({}, {
+            "business_action_deadline": os.environ.get("BUSINESS_ACTION_DEADLINE"),
+            "starts_at": os.environ.get("SCHEDULED_SESSION_START"),
+            "ends_at": os.environ.get("SCHEDULED_SESSION_END"),
+        })
+        try:
+            budget_available = action_start_allowed(
+                deadline=deadline, bounded_action_seconds=outreach_reserve_seconds,
+            ) and business_actions_allowed_now(business_action_deadline=deadline)
+        except ValueError:
+            return "invalid_business_deadline"
+        return "" if budget_available else "business_budget_exhausted"
+
     try:
         press_home(d)
         time.sleep(0.3)
@@ -3870,7 +3905,11 @@ def _prepare_follow_to_unfollow_probe_surface(
         if not verify_app_foreground(d, pkg):
             return _finish(False, "instagram_not_foreground_after_app_start")
 
-        handoff_context = {"expected_package_name": pkg, "strict_handoff": True} if strict_handoff else {}
+        handoff_context = {
+            "expected_package_name": pkg,
+            "strict_handoff": True,
+            "h3_recovery_blocker": h3_recovery_blocker,
+        } if strict_handoff else {}
         if not open_own_profile_from_bottom_nav(d, expected_username=uname, **handoff_context):
             return _finish(False, "own_profile_open_failed")
 
@@ -4621,6 +4660,9 @@ def _run_follow_to_unfollow_real(
             account_username=uname,
             run_id=run_id,
             strict_handoff=True,
+            request_id=request_id,
+            business_action_deadline=business_action_deadline,
+            outreach_reserve_seconds=outreach_reserve_seconds,
         )
         if not bool(surface_prep.get("surface_prep_ok")):
             surface_skip_reason = (

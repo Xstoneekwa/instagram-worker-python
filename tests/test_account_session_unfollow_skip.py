@@ -1,11 +1,109 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import account_session_orchestrator as account_session
 import outreach_session_orchestrator
+
+
+class H3SurfaceRecoveryBoundaryTest(unittest.TestCase):
+    package = "com.instagram.androig"
+    binding = {
+        "account_id": "account",
+        "request_id": "request",
+        "run_id": "run",
+        "lease_id": "lease",
+        "package": package,
+    }
+
+    def prepare(self, *, strict, observe=None, verified=True, **kwargs):
+        import instagram_ui_profile_v1 as ui_profile
+
+        device = SimpleNamespace(app_current=lambda: {"package": self.package})
+        observations = []
+        nav_args = []
+
+        def open_profile(_device, **context):
+            nav_args.append(context)
+            if observe is None:
+                return True
+            for _ in observe:
+                observations.append(context["h3_recovery_blocker"]())
+                if observations[-1]:
+                    return False
+            return True
+
+        with (
+            patch.object(account_session.config, "INSTAGRAM_PACKAGE", self.package),
+            patch.object(account_session, "press_home") as home,
+            patch.object(account_session, "app_start") as warm_launch,
+            patch.object(account_session.time, "sleep") as waits,
+            patch.object(account_session, "verify_app_foreground", return_value=True),
+            patch.object(account_session, "open_own_profile_from_bottom_nav", side_effect=open_profile),
+            patch.object(account_session, "verify_own_profile", return_value=(verified, {})) as verify,
+            patch.object(ui_profile, "snapshot", side_effect=observe) as snapshot,
+            patch.object(ui_profile, "check_device"),
+            patch.object(account_session, "read_stop", return_value=None),
+        ):
+            result = account_session._prepare_follow_to_unfollow_probe_surface(
+                device, account_id="account", account_username="owner", run_id="run",
+                request_id="request", strict_handoff=strict, **kwargs,
+            )
+        home.assert_called_once_with(device)
+        warm_launch.assert_called_once_with(device, self.package)
+        self.assertEqual(waits.call_count, 2)
+        if observe is None:
+            snapshot.assert_not_called()
+        if result["surface_prep_failure_reason"] == "own_profile_open_failed":
+            verify.assert_not_called()
+        else:
+            verify.assert_called_once_with(device, "owner")
+        return result, nav_args[0], observations
+
+    def test_h2_and_nominal_h3_keep_the_existing_surface_prep(self):
+        h2, args, _ = self.prepare(strict=False)
+        self.assertTrue(h2["surface_prep_ok"])
+        self.assertEqual(args, {"expected_username": "owner"})
+        h3, args, _ = self.prepare(strict=True)
+        self.assertTrue(h3["surface_prep_ok"])
+        self.assertEqual(args["expected_package_name"], self.package)
+        self.assertTrue(args["strict_handoff"])
+
+    def test_recovery_refuses_a_missing_or_replaced_session_lease(self):
+        cases = (
+            ([None], ["device_lease_unproved"]),
+            ([dict(self.binding, request_id="other")], ["device_lease_unproved"]),
+            ([self.binding, dict(self.binding, lease_id="other")], ["", "device_lease_unproved"]),
+        )
+        for snapshots, expected in cases:
+            with self.subTest(expected=expected):
+                result, _, reasons = self.prepare(strict=True, observe=snapshots)
+                self.assertEqual(result["surface_prep_failure_reason"], "own_profile_open_failed")
+                self.assertEqual(reasons, expected)
+
+    def test_recovery_preserves_the_business_deadline_and_outreach_reserve(self):
+        now = datetime.now(timezone.utc)
+        for deadline, reserve, expected in (
+            (now - timedelta(seconds=1), 0, "business_budget_exhausted"),
+            (now + timedelta(seconds=30), 60, "business_budget_exhausted"),
+            (now + timedelta(seconds=90), 60, ""),
+        ):
+            with self.subTest(reserve=reserve, expected=expected):
+                result, _, reasons = self.prepare(
+                    strict=True, observe=[self.binding], business_action_deadline=deadline.isoformat(),
+                    outreach_reserve_seconds=reserve,
+                )
+                self.assertEqual(reasons, [expected])
+                self.assertEqual(result["surface_prep_ok"], not expected)
+
+    def test_recovery_cannot_replace_the_final_profile_verification(self):
+        result, _, reasons = self.prepare(strict=True, observe=[self.binding], verified=False)
+        self.assertEqual(reasons, [""])
+        self.assertEqual(result["surface_prep_failure_reason"], "own_profile_verify_failed")
+        self.assertFalse(result["own_profile_verified"])
 
 
 class AccountSessionUnfollowSkipTest(unittest.TestCase):
