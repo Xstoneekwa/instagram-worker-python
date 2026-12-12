@@ -973,6 +973,38 @@ class _TimedExistsProxy:
         return repr(bool(self))
 
 
+@dataclass(frozen=True, repr=False)
+class CapturedHierarchy:
+    xml: str
+    received_at_ns: int
+    ui_epoch: int
+
+
+class FinalHierarchyCapture:
+    """Pass through the device and retain one response from existing reads."""
+
+    def __init__(self, device: Any, *, ui_epoch: Callable[[], int]):
+        self._device = device
+        self._ui_epoch = ui_epoch
+        self.last: CapturedHierarchy | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._device, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._device(*args, **kwargs)
+
+    def dump_hierarchy(self, *args: Any, **kwargs: Any) -> Any:
+        self.last = None
+        result = self._device.dump_hierarchy(*args, **kwargs)
+        try:
+            if isinstance(result, str) and 0 < len(result) <= 256 * 1024:
+                self.last = CapturedHierarchy(result, time.time_ns(), self._ui_epoch())
+        except Exception:
+            self.last = None
+        return result
+
+
 def instrument_device(device: Any, *, emit: Callable[..., None] | None = None, observe_properties: bool = False) -> Any:
     """Wrap existing calls only. If wrapping cannot be established, return the raw device."""
 

@@ -49,6 +49,8 @@ from follow_target_private_streak_retirement_v1 import (
     PrivateProfileStreakRetirement,
 )
 from run_latency_observability_v1 import (
+    CapturedHierarchy,
+    FinalHierarchyCapture,
     capture_deferred_persistence,
     deferred_persistence_timing,
     first_scroll_segment_fields,
@@ -5514,6 +5516,7 @@ def _cleanup_session_apps(d) -> bool:
 _DEFER_TERMINAL_RUN_STATUS_UNTIL_CLEANUP = False
 _RUNNER_SESSION_CLEANUP_COMPLETE = False
 _PENDING_TERMINAL_RUN_STATUS: dict[str, Any] | None = None
+_PENDING_NATIVE_PROFILE_SNAPSHOT: tuple[CapturedHierarchy, dict[str, str]] | None = None
 _CURRENT_RUN_REQUEST_ID: str | None = None
 _CURRENT_RUN_ID: str | None = None
 _CURRENT_ACCOUNT_ID: str | None = None
@@ -5567,6 +5570,64 @@ def _terminalize_run_request_after_cleanup(run_status: str) -> None:
             request_status=request_status,
             error=str(exc)[:200],
         )
+
+
+def _verify_identity_with_native_profile_capture(device, verify_identity, **kwargs):
+    capture = FinalHierarchyCapture(device, ui_epoch=ui_continuity_v1.epoch)
+    result = verify_identity(capture, **kwargs)
+    if (result.ok and result.identity_evidence == "username_exact_match"
+            and result.verification_method.startswith("own_profile_username_exact:")
+            and result.meta.get("profile_opened") is True):
+        return result, capture.last
+    return result, None
+
+
+def _queue_native_profile_snapshot() -> None:
+    global _PENDING_NATIVE_PROFILE_SNAPSHOT
+    pending = _PENDING_NATIVE_PROFILE_SNAPSHOT
+    _PENDING_NATIVE_PROFILE_SNAPSHOT = None
+    if pending is None:
+        return
+    captured, binding = pending
+    try:
+        from cooperative_business_stop import StopContext
+        from own_profile_navigation import read_native_own_profile_counts
+
+        account_id, request_id, device_id = (binding[key] for key in ("account_id", "request_id", "device_id"))
+        context = StopContext.from_env()
+        if context is None or (context.account_id, context.request_id, context.device_id) != (
+            account_id, request_id, device_id,
+        ) or context.run_id not in {"", binding["run_id"]}:
+            return
+        claimed_at = datetime.fromisoformat(context.generation.replace("Z", "+00:00"))
+        if claimed_at.tzinfo is None:
+            return
+        worker_id = _run_control_dispatcher_worker_id()
+        lease_id = _device_lock_token_for_initial_gate(account_id, request_id, worker_id)
+        counts = read_native_own_profile_counts(
+            captured.xml, package=binding["package"], username=binding["username"],
+        )
+        if not counts:
+            log("info", "native_profile_snapshot_skipped", reason="no_exact_owned_profile_metrics")
+            return
+        payload = {f"p_{key}": value for key, value in binding.items()}
+        payload.update(
+            p_worker_id=worker_id,
+            p_lease_id=lease_id,
+            p_claimed_at=claimed_at.isoformat(),
+            p_observed_at=datetime.fromtimestamp(captured.received_at_ns / 1_000_000_000, timezone.utc).isoformat(),
+            p_followers_count=counts.get("followers"),
+            p_following_count=counts.get("following"),
+            p_posts_count=counts.get("posts"),
+        )
+        enqueued = deferred_projection_outbox.enqueue([{
+            "kind": "supabase_step",
+            "payload": {"fn_name": "record_native_social_profile_snapshot_v1", "args": [payload]},
+        }])
+        if enqueued != 1:
+            log("warning", "native_profile_snapshot_skipped", reason="outbox_not_enqueued")
+    except Exception as exc:
+        log("warning", "native_profile_snapshot_skipped", error_type=type(exc).__name__)
 
 
 def _return_with_cleanup(d, code: int) -> int:
@@ -5639,6 +5700,7 @@ def _return_with_cleanup(d, code: int) -> int:
             persisted=bool(persisted_status),
         )
     _DEFER_TERMINAL_RUN_STATUS_UNTIL_CLEANUP = False
+    _queue_native_profile_snapshot()
     return code
 
 
@@ -26326,10 +26388,12 @@ def _main_impl() -> int:
     global _CURRENT_FOLLOW_PERSISTENCE_RUN_BINDING
     global _DEFER_TERMINAL_RUN_STATUS_UNTIL_CLEANUP
     global _RUNNER_SESSION_CLEANUP_COMPLETE, _PENDING_TERMINAL_RUN_STATUS
+    global _PENDING_NATIVE_PROFILE_SNAPSHOT
     global _V1_PRE_DEVICE_CONTROL_PLANE_REQUIRED
     _DEFER_TERMINAL_RUN_STATUS_UNTIL_CLEANUP = True
     _RUNNER_SESSION_CLEANUP_COMPLETE = False
     _PENDING_TERMINAL_RUN_STATUS = None
+    _PENDING_NATIVE_PROFILE_SNAPSHOT = None
     _CURRENT_FOLLOW_PERSISTENCE_RUN_BINDING = None
     _CURRENT_RUN_ID = None
     _CURRENT_ACCOUNT_ID = None
@@ -28233,6 +28297,7 @@ def _main_impl() -> int:
     startup_evidence["instagram_foreground_verified_at"] = datetime.now(
         timezone.utc
     ).isoformat()
+    native_profile_foreground_certified = False
     if (account_session_run and admitted_run_id) or (
         outreach_session_run and run_request_id and run_id
     ):
@@ -28266,6 +28331,7 @@ def _main_impl() -> int:
                 business_actions_started=False,
             )
             return _return_with_cleanup(d, 94)
+        native_profile_foreground_certified = True
         log(
             "info",
             "account_session_active_evidence_certified",
@@ -28294,6 +28360,7 @@ def _main_impl() -> int:
     )
 
     verified_current_account_username = None
+    verified_profile_hierarchy = None
     if (
         supabase_mode
         and not unfollow_session_run
@@ -28318,8 +28385,17 @@ def _main_impl() -> int:
             run_id=run_id or None,
         )
         if identity is None:
+            verify_identity = verify_active_instagram_account_matches_expected
+            if native_profile_foreground_certified and dm_certification_context is None:
+                def verify_identity(device, **kwargs):
+                    nonlocal verified_profile_hierarchy
+                    result, verified_profile_hierarchy = _verify_identity_with_native_profile_capture(
+                        device, verify_active_instagram_account_matches_expected, **kwargs,
+                    )
+                    return result
+
             identity = _startup_phone_mutation(_startup_boundary, 'before_emitter_identity',
-                verify_active_instagram_account_matches_expected,
+                verify_identity,
                 d,
                 expected_account_username=account_username,
                 account_id=account_id,
@@ -28596,6 +28672,16 @@ def _main_impl() -> int:
                 target_username=account_username or None,
             )
             return _return_with_cleanup(d, 0)
+
+    if (verified_profile_hierarchy is not None and verified_profile_hierarchy.ui_epoch == ui_continuity_v1.epoch()
+            and not ui_continuity_v1.failed() and verified_current_account_username
+            and dispatch_ctx.get("app_instance_id") and dispatch_ctx.get("device_id")):
+        _PENDING_NATIVE_PROFILE_SNAPSHOT = (verified_profile_hierarchy, {
+            "account_id": account_id, "run_id": run_id, "request_id": run_request_id,
+            "device_id": dispatch_ctx["device_id"], "app_instance_id": dispatch_ctx["app_instance_id"],
+            "package": config.INSTAGRAM_PACKAGE, "username": verified_current_account_username,
+        })
+    verified_profile_hierarchy = None
 
     if welcome_baseline_run:
         if not supabase_mode or not account_id:

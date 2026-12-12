@@ -3781,6 +3781,15 @@ def mark_pre_device_safe_stop_v1(
     return dict(out or {}) if isinstance(out, dict) else {"ok": False, "raw": out}
 
 
+def record_native_social_profile_snapshot_v1(params: dict[str, Any]) -> dict[str, Any]:
+    """One bounded outbox attempt. Only transport failures need a replay."""
+    result = call_rpc_once("record_native_social_profile_snapshot_v1", params, timeout_seconds=2.0)
+    if not isinstance(result, dict) or result.get("status") not in {"inserted", "duplicate", "rejected"}:
+        raise RuntimeError("native_profile_snapshot_receipt_invalid")
+    log("info", "native_profile_snapshot_result", status=result["status"], reason=result.get("reason"))
+    return result
+
+
 def certify_account_startup_foreground_v1(
     *,
     run_id: str,

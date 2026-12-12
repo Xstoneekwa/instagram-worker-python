@@ -387,6 +387,70 @@ def _own_profile_xml_package_proved(hierarchy: str, package: str) -> bool:
     return package in packages and packages <= {package, "com.android.systemui"}
 
 
+_NATIVE_PROFILE_METRICS = (
+    ("followers", "profile_header_followers_stacked_familiar", "profile_header_familiar_followers_value", r"followers?|abonnés?"),
+    ("following", "profile_header_following_stacked_familiar", "profile_header_familiar_following_value", r"following|abonnements?"),
+    ("posts", "profile_header_post_count_front_familiar", "profile_header_familiar_post_count_value", r"posts?|publications?"),
+)
+
+
+def _exact_profile_header_count(value: str, label: str = "") -> int | None:
+    count = r"[0-9]{1,10}|[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3}){1,3}"
+    suffix = rf"\s*(?:{label})" if label else ""
+    match = re.fullmatch(rf"({count}){suffix}", value.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    number = int(re.sub(r"\s", "", match[1]))
+    return number if number <= 2147483647 else None
+
+
+def read_native_own_profile_counts(hierarchy: str, *, package: str, username: str) -> dict[str, int]:
+    """Read only exact counts from the package-bound, already verified header."""
+    if not _own_profile_xml_package_proved(hierarchy, package):
+        return {}
+    expected = _normalize_handle(username)
+    outcome, evidence = classify_own_profile_destination(hierarchy, expected_username=expected)
+    if (outcome is not OwnProfileNavigationOutcome.PROFILE_OPENED or not expected
+            or _normalize_handle(evidence["action_bar_title"]) != expected
+            or not evidence["own_profile_control_present"] or not evidence["profile_tab_selected"]
+            or evidence["profile_title_method"] not in {"action_bar_title", "profile_header_username"}):
+        return {}
+
+    prefix = f"{package}:id/"
+    nodes = [node for node in ET.fromstring(hierarchy).iter("node") if node.get("package") == package]
+    titles = {
+        _normalize_handle(node.get("text") or node.get("content-desc") or "")
+        for node in nodes if node.get("resource-id") in {
+            prefix + "action_bar_title", prefix + "action_bar_large_title_auto_size", prefix + "profile_header_username",
+        } and (node.get("text") or node.get("content-desc"))
+    }
+    if titles != {expected} or any("dialog" in (node.get("class") or "").casefold() for node in nodes):
+        return {}
+    headers = [node for node in nodes if node.get("resource-id") == prefix + "profile_header_container"]
+    if len(headers) != 1 or not any(
+        node.get("package") == package and node.get("clickable") == "true" and node.get("enabled") != "false"
+        and _normalize_surface_text(node.get("content-desc") or node.get("text") or "") in {"edit profile", "modifier le profil"}
+        for node in headers[0].iter("node")
+    ):
+        return {}
+
+    counts = {}
+    header_nodes = [node for node in headers[0].iter("node") if node.get("package") == package]
+    for metric, container_id, value_id, label in _NATIVE_PROFILE_METRICS:
+        containers = [node for node in header_nodes if node.get("resource-id") == prefix + container_id]
+        if len(containers) != 1:
+            continue
+        container = containers[0]
+        values = {_exact_profile_header_count(container.get("content-desc") or "", label)}
+        for node in container.iter("node"):
+            if node.get("package") == package and node.get("resource-id") == prefix + value_id:
+                values.add(_exact_profile_header_count(node.get("text") or node.get("content-desc") or ""))
+        values.discard(None)
+        if len(values) == 1:
+            counts[metric] = values.pop()
+    return counts
+
+
 def _h3_recovery_nodes(xml: str, package: str) -> list[ET.Element]:
     nodes = list(ET.fromstring(xml).iter("node"))
     empty_chrome = {f"{package}:id/{name}" for name in (
