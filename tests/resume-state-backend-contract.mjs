@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { stripTypeScriptTypes } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 const [backendRoot, serializedStates] = process.argv.slice(2);
@@ -14,12 +14,11 @@ function read(relative) {
   sources[relative] = createHash('sha256').update(bytes).digest('hex');
   return bytes.toString('utf8');
 }
-const source = read('lib/instagram-dashboard/resume-state-contract.ts');
-const code = stripTypeScriptTypes(source);
-const backend = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 async function pureModule(relative) {
-  return import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(read(relative))).toString('base64')}`);
+  read(relative);
+  return import(pathToFileURL(path.resolve(backendRoot, relative)).href);
 }
+const backend = await pureModule('lib/instagram-dashboard/resume-state-contract.ts');
 const authorization = await pureModule('lib/instagram-dashboard/incident-resume-authorization.ts');
 const policy = await pureModule('lib/instagram-dashboard/auto-restart-candidate-policy.ts');
 assert.deepEqual([...backend.DB_ALLOWED_RESUME_STATES].sort(), [...states].sort());
