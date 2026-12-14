@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from ct_target_evaluation_evidence import EvaluationEvidenceWriter
 from logs import log
+from follow_persistence_rpc import canonical_username, deterministic_action_id, parse_postgres_timestamp
 from run_latency_observability_v1 import current_context, timing_enabled
 import account_protection_lists
 
@@ -235,7 +236,18 @@ def _request_urlopen(
             timing["backoff_ms"] = timing.get("backoff_ms", 0.0)
         try:
             with request.urlopen(req, timeout=timeout_s) as resp:
-                return resp.read()
+                raw = resp.read()
+                if op == "GET ig_interaction_events" and req.get_header("Prefer") == "count=exact":
+                    # This one bounded read must never turn a partial REST page
+                    # into additional daily allowance. No second request.
+                    content_range = str(resp.headers.get("Content-Range") or "")
+                    page = json.loads(raw)
+                    if not isinstance(page, list):
+                        raise ValueError("follow_day_count_invalid")
+                    expected_range = f"0-{len(page)-1}/{len(page)}" if page else "*/0"
+                    if content_range != expected_range:
+                        raise ValueError("follow_day_count_incomplete")
+                return raw
         except error.HTTPError as exc:
             latency_ms = int((time.monotonic() - started) * 1000)
             detail = exc.read().decode("utf-8", errors="replace")
@@ -4155,13 +4167,14 @@ def count_successful_follows_today(account_id: str) -> int:
     """Count persisted verified follows for the current SAST business day."""
     aid = str(account_id or "").strip()
     if not aid:
-        return 0
-    _business_date, start, _end = sast_business_day_window()
+        raise ValueError("follow_account_missing")
+    business_date, start, end = sast_business_day_window()
     rows = _request_json(
         "GET",
         "ig_interaction_events",
+        prefer_resolution="count=exact",
         query={
-            "select": "id,event_at",
+            "select": "id,account_id,run_id,username,event_at,event_type,event_status,request_id",
             "account_id": f"eq.{aid}",
             "interaction_type": "eq.follow",
             "interaction_status": "eq.success",
@@ -4172,10 +4185,44 @@ def count_successful_follows_today(account_id: str) -> int:
             "event_type": "in.(follow_verified,follow_verified_persisted_v1)",
             "run_id": "not.is.null",
             "event_at": f"gte.{start.isoformat()}",
-            "limit": "10000",
+            "and": f"(event_at.lt.{end.isoformat()})",
+            "limit": "1000",
         },
     )
-    return len(rows or []) if isinstance(rows, list) else 0
+    if not isinstance(rows, list) or len(rows) >= 1000:
+        raise ValueError("follow_day_count_unavailable")
+    # The persistence intent identifies one action independently of the number
+    # of stage receipts. Keep the observation time and any request binding as
+    # consistency checks, never as extra credits for another action.
+    ids: set[str] = set()
+    observed: dict[str, tuple[datetime, str | None]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("account_id") != aid:
+            raise ValueError("follow_day_receipt_account")
+        event_id, run, request_id = row.get("id"), row.get("run_id"), row.get("request_id")
+        raw_name = row.get("username")
+        name = canonical_username(raw_name) if isinstance(raw_name, str) else ""
+        instant = parse_postgres_timestamp(row.get("event_at"))
+        if (not isinstance(event_id, str) or not event_id.strip() or event_id in ids
+                or not isinstance(run, str) or not run.strip()
+                or (request_id is not None and (not isinstance(request_id, str) or not request_id.strip()))
+                or not re.fullmatch(r"[a-z0-9._]{1,30}", name)
+                or instant is None or not start <= instant < end
+                or row.get("event_type") not in ("follow_verified", "follow_verified_persisted_v1")
+                or row.get("event_status") != "success"):
+            raise ValueError("follow_day_receipt_unavailable")
+        ids.add(event_id)
+        action = deterministic_action_id(aid, run, name)
+        prior = observed.get(action)
+        if prior:
+            prior_at, prior_request = prior
+            if instant != prior_at or (prior_request and request_id and prior_request != request_id):
+                raise ValueError("follow_day_receipt_conflict")
+            request_id = request_id or prior_request
+        observed[action] = (instant, request_id)
+    if sast_business_day_window()[0] != business_date:
+        raise ValueError("follow_day_changed")
+    return len(observed)
 
 
 def fetch_canonical_follow_receipts_for_unfollow(
@@ -4369,7 +4416,7 @@ def get_follow_runtime_cap_inputs(account_id: str) -> dict[str, Any]:
     aid = str(account_id or "").strip()
     if not aid:
         return {}
-    settings = None
+    business_date, _, until = sast_business_day_window()
     rows = _request_json(
         "GET",
         "ig_account_settings",
@@ -4379,36 +4426,60 @@ def get_follow_runtime_cap_inputs(account_id: str) -> dict[str, Any]:
             "limit": "1",
         },
     )
-    if rows and isinstance(rows, list):
-        settings = rows[0]
-    summary = get_account_package_summary(aid) or {}
+    if (not isinstance(rows, list) or len(rows) > 1
+            or (rows and (not isinstance(rows[0], dict) or rows[0].get("account_id") != aid))):
+        raise ValueError("follow_settings_unavailable")
+    settings = rows[0] if rows else None
+    summary = get_account_package_summary(aid)
+    if (not summary or summary.get("account_id") != aid
+            or summary.get("commercial_package_code") in (None, "", "outreach_standalone")):
+        raise ValueError("follow_package_unavailable")
     package_caps = summary.get("package_caps") if isinstance(summary.get("package_caps"), dict) else {}
     package_defaults = summary.get("package_defaults") if isinstance(summary.get("package_defaults"), dict) else {}
     preview = summary.get("effective_caps_preview") if isinstance(summary.get("effective_caps_preview"), dict) else {}
     manual_session = (settings or {}).get("follow_limit")
     legacy_session = (settings or {}).get("max_follow_per_run")
     manual_day = (settings or {}).get("max_actions_per_day")
-    configured_session = manual_session or package_defaults.get("follow_session")
-    configured_day = manual_day or package_defaults.get("follow_day")
-    package_day = package_caps.get("follow_day")
-    package_session = package_caps.get("follow_session")
-    warmup_day_cap = preview.get("warmup_follow_day_cap")
-    effective_day = preview.get("follow_day")
-    follows_done_today = count_successful_follows_today(aid)
-    day_candidates = []
-    for value in (configured_day, effective_day, package_day):
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError):
-            parsed = 0
-        if parsed > 0:
-            day_candidates.append(parsed)
-    try:
-        day_cap = min(day_candidates) if day_candidates else 0
-    except (TypeError, ValueError):
-        day_cap = 0
+    def limit(value: Any) -> int:
+        if type(value) is not int or value < 0:
+            raise ValueError("follow_limit_unavailable")
+        return value
+
+    configured_session = limit(package_defaults.get("follow_session") if manual_session is None else manual_session)
+    configured_day = limit(package_defaults.get("follow_day") if manual_day is None else manual_day)
+    package_day = limit(package_caps.get("follow_day"))
+    package_session = limit(package_caps.get("follow_session"))
+    warmup_day_cap = limit(preview.get("warmup_follow_day_cap"))
+    effective_day = limit(preview.get("follow_day"))
+    effective_session = limit(preview.get("follow_session"))
+    version = preview.get("warmup_policy_version", 1)
+    day = summary.get("warmup_day")
+    enabled = preview.get("warmup_enabled")
+    if (type(version) is not int or version not in (1, 2) or type(day) is not int
+            or not 1 <= day <= (7 if version == 2 else 4)
+            or type(enabled) is not bool or preview.get("warmup_applied") is not enabled
+            or summary.get("warmup_status") != ("disabled" if not enabled else
+                "warmed_up" if day == (7 if version == 2 else 4) else "warming_up")):
+        raise ValueError("follow_projection_inconsistent")
+    if version == 1 and any(k in preview for k in (
+            "warmup_schedule", "follow_business_day", "follow_verified_today")):
+        raise ValueError("follow_projection_mixed")
+    follows_done_today = limit(count_successful_follows_today(aid))
+    if version == 2:
+        schedule = preview.get("warmup_schedule")
+        if (preview.get("follow_business_day") != business_date
+                or not isinstance(schedule, list) or len(schedule) != 7
+                or any(type(n) is not int or n < 0 for n in schedule)
+                or (enabled and schedule[day - 1] != warmup_day_cap)
+                or limit(preview.get("follow_verified_today")) != follows_done_today):
+            raise ValueError("follow_projection_changed")
+    if sast_business_day_window()[0] != business_date:
+        raise ValueError("follow_day_changed")
+    day_cap = min(configured_day, effective_day, package_day, warmup_day_cap)
     return {
         "db_follow_per_session_limit": configured_session,
+        "follow_session_ceiling": min(configured_session, package_session, effective_session),
+        "follow_day_end_epoch": until.timestamp(),
         "db_max_follow_per_run": legacy_session,
         "follow_limit_from_db": manual_session,
         "package_default_follow_session_cap": package_defaults.get("follow_session"),

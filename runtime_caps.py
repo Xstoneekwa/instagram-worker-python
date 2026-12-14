@@ -109,6 +109,10 @@ def resolve_follow_runtime_limits(
     db_max_follow_per_run: Any = None,
     account_follow_day_cap: Any = None,
     follow_day_remaining_today: Any = None,
+    follows_done_today: Any = None,
+    managed_session_ceiling: Any = None,
+    managed_account: bool = False,
+    session_consumed: int = 0,
     package_follow_day_cap: Any = None,
     package_follow_session_cap: Any = None,
     warmup_follow_day_cap: Any = None,
@@ -191,7 +195,18 @@ def resolve_follow_runtime_limits(
     if ops_day_cap > 0:
         day_candidates.append(ops_day_cap)
     effective_follow_day_cap = min(day_candidates)
-    remaining_effective_day_quota = min(day_remaining, effective_follow_day_cap)
+    # The incoming DB remainder has already been debited. Reconcile
+    # independently with the stricter operational ceiling, never debit it twice.
+    valid_count = type(follows_done_today) is int and follows_done_today >= 0
+    evidence = valid_count and all(type(v) is int and v >= 0 for v in (
+        managed_session_ceiling, db_follow_per_session_limit, follow_day_remaining_today,
+        account_follow_day_cap, package_follow_day_cap, package_follow_session_cap,
+        warmup_follow_day_cap, session_consumed,
+    ))
+    spent = follows_done_today if valid_count else 0
+    remaining_effective_day_quota = min(day_remaining, max(0, effective_follow_day_cap - spent))
+    if managed_account and not evidence:
+        remaining_effective_day_quota = 0
     session_candidates = [
         db_session,
         package_session_cap,
@@ -200,12 +215,17 @@ def resolve_follow_runtime_limits(
     ]
     if resolved_ops_session_cap > 0:
         session_candidates.append(resolved_ops_session_cap)
+    if managed_account and evidence:
+        absolute = min(managed_session_ceiling, db_session, package_session_cap, warmup_cap)
+        if resolved_ops_session_cap > 0:
+            absolute = min(absolute, resolved_ops_session_cap)
+        session_candidates.append(max(0, absolute - session_consumed))
     effective_follow_max = min(session_candidates)
     effective_iterations_max = (
         min(iterations_max, effective_follow_max)
         if iterations_env_present
         else effective_follow_max
-        if has_db_session_cap
+        if has_db_session_cap or managed_account
         else iterations_max
     )
     limiting_candidates = [
@@ -217,7 +237,11 @@ def resolve_follow_runtime_limits(
         (warmup_cap, "warmup_cap"),
     ]
     if ops_day_cap > 0:
-        limiting_candidates.append((ops_day_cap, "ops_hard_day_cap"))
+        limiting_candidates.append((max(0, ops_day_cap - spent), "ops_hard_day_cap"))
+    if managed_account and evidence:
+        limiting_candidates.append((max(0, absolute - session_consumed), "session_remaining"))
+    if managed_account and not evidence:
+        limiting_candidates.insert(0, (0, "follow_projection_unavailable"))
     if resolved_ops_session_cap > 0:
         limiting_candidates.append((resolved_ops_session_cap, "ops_hard_session_cap"))
     return {

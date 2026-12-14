@@ -355,9 +355,12 @@ class RuntimeCapsTest(unittest.TestCase):
     def test_follow_daily_counter_uses_verified_events_and_sast_boundary(self) -> None:
         captured: dict[str, object] = {}
 
-        def fake_request(method: str, table: str, *, query: dict[str, str]):
+        def fake_request(method: str, table: str, *, query: dict[str, str], prefer_resolution: str):
+            self.assertEqual(prefer_resolution, "count=exact")
             captured.update({"method": method, "table": table, "query": query})
-            return [{"id": "event-1", "event_at": query["event_at"]}]
+            return [{"id": "event-1", "account_id": "account-a", "run_id": "run",
+                     "event_at": query["event_at"][4:], "username": "profile",
+                     "event_type": "follow_verified", "event_status": "success"}]
 
         with patch.object(supabase_client, "_request_json", side_effect=fake_request):
             count = supabase_client.count_successful_follows_today("account-a")
@@ -378,9 +381,11 @@ class RuntimeCapsTest(unittest.TestCase):
 
     def test_follow_runtime_inputs_fall_back_to_package_defaults(self) -> None:
         summary = {
+            "account_id": "account-a", "commercial_package_code": "growth", "warmup_status": "warming_up",
             "package_defaults": {"follow_day": 50, "follow_session": 25},
             "package_caps": {"follow_day": 80, "follow_session": 80},
-            "effective_caps_preview": {"follow_day": 10, "warmup_follow_day_cap": 10},
+            "effective_caps_preview": {"follow_day": 10, "warmup_follow_day_cap": 10,
+                                       "warmup_applied": True, "warmup_enabled": True, "follow_session": 10},
             "warmup_day": 1,
         }
         with patch.object(supabase_client, "_request_json", return_value=[]):
@@ -433,6 +438,128 @@ class RuntimeCapsTest(unittest.TestCase):
         )
 
         self.assertEqual(out, 50)
+
+
+class ManagedFollowTest(unittest.TestCase):
+    def resolve(self, *, cap=50, used=17, session=50, current=0, remaining=33, ops=20):
+        return resolve_follow_runtime_limits(
+            managed_account=True, follows_done_today=used, session_consumed=current,
+            db_follow_per_session_limit=session, managed_session_ceiling=session,
+            account_follow_day_cap=120, package_follow_day_cap=120, package_follow_session_cap=120,
+            warmup_follow_day_cap=cap, follow_day_remaining_today=remaining,
+            ops_hard_day_cap=ops, environ={})
+
+    def test_reconcile_independent_remainders(self):
+        self.assertEqual(self.resolve()["effective_follow_max"], 3)
+        self.assertEqual(self.resolve(remaining=2)["effective_follow_max"], 2)
+        self.assertEqual(self.resolve(current=14, session=15)["effective_follow_max"], 1)
+        self.assertEqual(self.resolve(used=27, cap=30, remaining=3, ops=0)["effective_follow_max"], 3)
+        for kwargs in (dict(used=20),dict(used=25),dict(session=0),dict(used=None),
+                       dict(used=True),dict(remaining=None),dict(remaining=0),dict(current=50)):
+            self.assertEqual(self.resolve(**kwargs)["effective_iterations_max"], 0)
+        self.assertEqual(resolve_follow_runtime_limits(managed_account=True,environ={})["effective_follow_max"],0)
+
+    def test_all_days_and_session_boundaries(self):
+        for cap in (10,20,30,40,50,50,120,120):
+            for ops in (0,20,63):
+                for used in range(125):
+                    for current in (0, 7, 50):
+                        result=self.resolve(cap=cap,used=used,current=current,remaining=max(0,cap-used),ops=ops)
+                        self.assertEqual(result["effective_follow_max"],max(0,min(min(cap,50)-current,min(cap,ops or cap)-used)))
+
+    def test_reject_missing_stale_malformed_cross_tenant_and_divergent_inputs(self):
+        day=supabase_client.sast_business_day_window()[0]
+        preview=dict(warmup_policy_version=2, warmup_enabled=True, warmup_applied=True,
+                     warmup_schedule=[10,20,30,40,50,50,120], warmup_follow_day_cap=30, follow_day=30,
+                     follow_session=30, follow_business_day=day, follow_verified_today=29)
+        summary=dict(account_id="a",commercial_package_code="pro",warmup_day=3,warmup_status="warming_up",
+                     package_caps=dict(follow_day=120,follow_session=120), effective_caps_preview=preview)
+        with patch.object(supabase_client,"_request_json",return_value=[dict(account_id="a",follow_limit=120,max_actions_per_day=120)]), \
+                patch.object(supabase_client,"count_successful_follows_today",return_value=29), \
+                patch.object(supabase_client,"get_account_package_summary",return_value=summary) as get:
+            self.assertEqual(supabase_client.get_follow_runtime_cap_inputs("a")["follow_day_remaining_today"],1)
+            for bad in [None,{},dict(summary,account_id="b"),dict(summary,commercial_package_code="outreach_standalone"),
+                        *[dict(summary,effective_caps_preview=dict(preview,**values)) for values in
+                          (dict(follow_day=None),dict(follow_verified_today=28),dict(follow_business_day="2020-01-01"),
+                           dict(follow_session="bad"),dict(warmup_policy_version=3),dict(warmup_schedule=[]),
+                           dict(warmup_policy_version=1),dict(warmup_schedule=[None,20,30,40,50,50,120]))]]:
+                get.return_value=bad
+                with self.assertRaises(ValueError):supabase_client.get_follow_runtime_cap_inputs("a")
+
+    def test_s03_proof_order_idempotence_distinct_actions_and_cold_resume(self):
+        from datetime import timedelta
+        day, start, end = supabase_client.sast_business_day_window()
+        proof = dict(account_id="A", run_id="R", username="@Case_1", id="live", event_status="success",
+                     event_type="follow_verified", event_at=start.isoformat())
+        deferred = dict(proof, id="stored", username="case_1", request_id="one",
+                        event_type="follow_verified_persisted_v1",
+                        event_at=start.astimezone(supabase_client.BUSINESS_TIMEZONE).isoformat())
+        summary = dict(account_id="A", commercial_package_code="pro", warmup_day=1, warmup_status="warming_up",
+                       package_caps=dict(follow_day=120, follow_session=120),
+                       package_defaults=dict(follow_day=120, follow_session=120),
+                       effective_caps_preview=dict(warmup_schedule=[10,20,30,40,50,50,120],
+                         warmup_policy_version=2, warmup_enabled=True, warmup_applied=True,
+                         warmup_follow_day_cap=10, follow_day=10, follow_session=10,
+                         follow_business_day=day, follow_verified_today=1))
+        for rows in ([proof], [deferred], [proof,deferred], [deferred,proof],
+                     [dict(proof,id=str(index)) for index in range(30)]+[deferred]):
+            with patch.object(supabase_client, "_request_json", side_effect=[[],rows]) as fetch, \
+                 patch.object(supabase_client, "get_account_package_summary", return_value=summary):
+                inputs = supabase_client.get_follow_runtime_cap_inputs("A")
+                self.assertEqual(fetch.call_count,2)
+                self.assertEqual(inputs["follow_day_remaining_today"],9)
+                self.assertEqual(inputs["follows_done_today"],1)
+        for other in (dict(proof, username="second", id="two"),dict(proof,run_id="R2",id="two")):
+            with patch.object(supabase_client,"_request_json",return_value=[proof,other]):
+                self.assertEqual(supabase_client.count_successful_follows_today("A"),2)
+        for bad in (dict(deferred,account_id="B"),dict(deferred,username="@@"),dict(deferred,run_id=None),
+                    dict(deferred,event_at=end.isoformat()),dict(deferred,event_at=None),
+                    dict(deferred,event_at=(start+timedelta(microseconds=1)).isoformat()),
+                    dict(deferred,id="live"),dict(deferred,event_status="failed"),
+                    dict(deferred,request_id="two"),dict(deferred,event_type="follow_requested")):
+            with patch.object(supabase_client,"_request_json",return_value=[dict(proof,request_id="one"),bad]):
+                with self.assertRaises(ValueError):
+                    supabase_client.count_successful_follows_today("A")
+        with patch.object(supabase_client,"_request_json",return_value=[proof]), \
+             patch.object(supabase_client,"sast_business_day_window",side_effect=[(day,start,end),("other",start,end)]):
+            with self.assertRaises(ValueError):
+                supabase_client.count_successful_follows_today("A")
+
+    def test_s03_page_integrity_before_folding_and_stale_snapshot(self):
+        import io,json
+        day, start, _ = supabase_client.sast_business_day_window()
+        proof=dict(account_id="a",run_id="r",username="same",event_type="follow_verified",
+                   event_status="success",event_at=start.isoformat())
+        with patch.object(supabase_client,"_base_url",return_value="https://fixture.invalid"), \
+             patch.object(supabase_client,"_service_key",return_value="fixture"), \
+             patch.object(supabase_client.request,"urlopen") as open_page:
+            for size in (2,999,1000):
+                response=io.BytesIO(json.dumps([dict(proof,id=str(i)) for i in range(size)]).encode())
+                response.headers={"Content-Range":f"0-{size-1}/{size}"}
+                open_page.return_value=response
+                if size<1000:
+                    self.assertEqual(supabase_client.count_successful_follows_today("a"),1)
+                else:
+                    with self.assertRaises(ValueError):
+                        supabase_client.count_successful_follows_today("a")
+
+    def test_counter_exact_page_and_zero(self):
+        import io
+        with patch.object(supabase_client,"_base_url",return_value="https://fixture.invalid"), \
+             patch.object(supabase_client,"_service_key",return_value="fixture"), \
+             patch.object(supabase_client.request,"urlopen") as open_page:
+            for content_range in ("*/0", "0-0/9", "", "*/1"):
+                response=io.BytesIO(b"[]")
+                response.headers={"Content-Range":content_range}
+                open_page.return_value=response
+                if content_range=="*/0":
+                    self.assertEqual(supabase_client.count_successful_follows_today("a"),0)
+                    self.assertIn("event_at.lt.",open_page.call_args.args[0].full_url)
+                else:
+                    with self.assertRaises(supabase_client.SupabaseRestError):
+                        supabase_client.count_successful_follows_today("a")
+        with patch.object(supabase_client,"_request_json",return_value=None):
+            with self.assertRaises(ValueError):supabase_client.count_successful_follows_today("a")
 
 
 if __name__ == "__main__":

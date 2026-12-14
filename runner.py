@@ -14078,7 +14078,12 @@ def _run_followers_list_engine_session(
                 reason=str(e)[:240],
             )
             follow_runtime_inputs = {}
+    session_follow_count_at_entry = int(_RUNTIME_FOLLOW_COUNT)
     follow_limits = resolve_follow_runtime_limits(
+        managed_account=bool(supabase_mode or account_id),
+        follows_done_today=follow_runtime_inputs.get("follows_done_today"),
+        managed_session_ceiling=follow_runtime_inputs.get("follow_session_ceiling"),
+        session_consumed=session_follow_count_at_entry,
         db_follow_per_session_limit=follow_runtime_inputs.get("db_follow_per_session_limit"),
         db_max_follow_per_run=follow_runtime_inputs.get("db_max_follow_per_run"),
         account_follow_day_cap=follow_runtime_inputs.get("max_actions_per_day_from_db"),
@@ -14089,7 +14094,17 @@ def _run_followers_list_engine_session(
         ops_hard_day_cap=getattr(config, "FOLLOW_HARD_MAX_PER_DAY", 0),
         ops_hard_session_cap=getattr(config, "FOLLOW_HARD_MAX_PER_SESSION", 0),
     )
-    session_follow_count_at_entry = int(_RUNTIME_FOLLOW_COUNT)
+    day_end = follow_runtime_inputs.get("follow_day_end_epoch")
+
+    def _follow_window_closed() -> bool:
+        return bool(supabase_mode or account_id) and (
+            not day_end or time.time() >= day_end
+            or follow_limits["effective_follow_max"] <= 0
+            or follow_limits["effective_iterations_max"] <= 0
+            or (session_global_follow_cap is not None and session_global_follow_cap <= 0)
+            or (target_follow_budget is not None and target_follow_budget <= 0)
+        )
+
     _runtime_follow_cap = int(getattr(config, "FOLLOW_MAX_PER_RUN", 0) or 0)
     runtime_absolute_cap = (
         _runtime_follow_cap
@@ -14423,7 +14438,7 @@ def _run_followers_list_engine_session(
         run_id=str(run_id or "") or None,
         start_from_current_followers_list=bool(start_from_current_followers_list),
     )
-    if _runtime_follow_cap_exceeded(_follow_max_per_run):
+    if _runtime_follow_cap_exceeded(_follow_max_per_run) or (follow_runtime_inputs and _follow_window_closed()):
         _target_rejection_record(
             target_scan_tracker,
             reason="global_follow_cap_reached",
@@ -14877,6 +14892,13 @@ def _run_followers_list_engine_session(
                 "tap_method": open_list_meta.get("tap_method"),
             },
         )
+
+    # Source classification (including private-source reconciliation) is
+    # independent of quota. No candidate may be scanned without fresh proof.
+    if _follow_window_closed():
+        log("warning", "follow_projection_unavailable_or_exhausted", phase="before_selection")
+        _mark_global_follow_cap_reached(phase="before_selection")
+        return 0
 
     _followers_iter_attr = getattr(config, "FOLLOWERS_LIST_MAX_ITERATIONS_PER_RUN", None)
     _publish_followers_session_summary(
@@ -16153,7 +16175,7 @@ def _run_followers_list_engine_session(
             if _fleet_cap_boundary is not None and _fleet_cap_boundary["remaining"] <= 0:
                 _mark_global_follow_cap_reached(phase="before_candidate_selection")
                 break
-            if _runtime_follow_cap_exceeded(_follow_max_per_run):
+            if _follow_window_closed() or _runtime_follow_cap_exceeded(_follow_max_per_run):
                 _mark_global_follow_cap_reached(phase="before_candidate_selection")
                 break
             if is_follow_target_rotation_pending(target_username=source_profile_username):
@@ -21420,7 +21442,8 @@ def _run_followers_list_engine_session(
                             "eligibility_passed": True,
                             "eligibility_reason": "candidate_reached_v1_follow_gate",
                             "follow_budget_available": bool(
-                                not _runtime_follow_cap_exceeded(_follow_max_per_run)
+                                not _follow_window_closed()
+                                and not _runtime_follow_cap_exceeded(_follow_max_per_run)
                                 and not _target_budget_reached()
                             ),
                             "configured_global_budget": int(
@@ -21736,7 +21759,7 @@ def _run_followers_list_engine_session(
                             )
                         return 42
                     continue
-                runtime_follow_cap_hit = _runtime_follow_cap_exceeded(_follow_max_per_run)
+                runtime_follow_cap_hit = _follow_window_closed() or _runtime_follow_cap_exceeded(_follow_max_per_run)
                 if (
                     runtime_follow_cap_hit
                     or _session_follow_quota_exceeded()
@@ -24939,7 +24962,7 @@ def _run_followers_list_engine_session(
                         next_candidate_blocked=not _critical_persist_ok,
                     )
                 _post_return_next_action = "same_target_next_candidate"
-                if _runtime_follow_cap_exceeded(_follow_max_per_run):
+                if _follow_window_closed() or _runtime_follow_cap_exceeded(_follow_max_per_run):
                     _post_return_next_action = "finish_run"
                 elif _target_budget_reached():
                     _post_return_next_action = "rotate_next_target"
@@ -25012,7 +25035,7 @@ def _run_followers_list_engine_session(
                     if _target_budget_reached():
                         _mark_target_budget_reached("target_budget_reached_after_follow_verified")
                 _post_return_next_action = "same_target_next_candidate"
-                if _runtime_follow_cap_exceeded(_follow_max_per_run):
+                if _follow_window_closed() or _runtime_follow_cap_exceeded(_follow_max_per_run):
                     _post_return_next_action = "finish_run"
                 elif _target_budget_reached():
                     _post_return_next_action = "rotate_next_target"
@@ -25977,7 +26000,7 @@ def _run_followers_list_engine_session(
                     return 0
 
             processed += 1
-            if _runtime_follow_cap_exceeded(_follow_max_per_run):
+            if _follow_window_closed() or _runtime_follow_cap_exceeded(_follow_max_per_run):
                 _mark_global_follow_cap_reached(phase="after_follow_candidate")
                 break
             if _target_budget_reached():
