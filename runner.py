@@ -6411,6 +6411,52 @@ def _build_target_perf_compact_payload(
     }
 
 
+def _resolve_managed_follow_budget(supabase_mode, account_id, follow_runtime_inputs, session_follow_count_at_entry):
+    return resolve_follow_runtime_limits(
+        managed_account=bool(supabase_mode or account_id),
+        follows_done_today=follow_runtime_inputs.get("follows_done_today"),
+        managed_session_ceiling=follow_runtime_inputs.get("follow_session_ceiling"),
+        session_consumed=session_follow_count_at_entry,
+        db_follow_per_session_limit=follow_runtime_inputs.get("db_follow_per_session_limit"),
+        db_max_follow_per_run=follow_runtime_inputs.get("db_max_follow_per_run"),
+        account_follow_day_cap=follow_runtime_inputs.get("max_actions_per_day_from_db"),
+        follow_day_remaining_today=follow_runtime_inputs.get("follow_day_remaining_today"),
+        package_follow_day_cap=follow_runtime_inputs.get("package_follow_day_cap"),
+        package_follow_session_cap=follow_runtime_inputs.get("package_follow_session_cap"),
+        warmup_follow_day_cap=follow_runtime_inputs.get("warmup_follow_day_cap"),
+        ops_hard_day_cap=getattr(config, "FOLLOW_HARD_MAX_PER_DAY", 0),
+        ops_hard_session_cap=getattr(config, "FOLLOW_HARD_MAX_PER_SESSION", 0),
+    )
+
+
+def _x05_execution(identity, request, run, attempt):
+    """Only complete a certified binding. Never replace a conflicting value."""
+    try:
+        request = _resolve_follow_persistence_request_id(request)
+        if (not identity or not request or not run or not identity.runtime_root_ok
+                or identity.request_id not in ("", None, request)
+                or identity.run_id not in ("", None, run)
+                or identity.attempt_id not in (None, attempt)):
+            return None
+        return bind_worker_runtime_identity(identity, request_id=request, run_id=run, attempt_id=attempt)
+    except (ValueError, RuntimeError, TypeError, AttributeError):
+        return None
+
+
+def _x05_check(identity, account, inputs, at_entry, maximum, *, recipient=None, admitted=None):
+    spent = inputs.get("follows_done_today")
+    current = _RUNTIME_FOLLOW_COUNT
+    if (identity is None or type(spent) is not int or spent < 0
+            or type(at_entry) is not int or type(current) is not int
+            or current < at_entry or type(maximum) is not int or maximum <= current
+            or not inputs.get("follow_day_end_epoch") or time.time() >= inputs["follow_day_end_epoch"]):
+        return None
+    return supabase_client.x05_follow_boundary(
+        identity=identity, account_id=account, request_id=identity.request_id, run_id=identity.run_id,
+        spent=spent + current - at_entry, session_spent=current, remaining=maximum - current,
+        recipient=recipient, admitted=admitted)
+
+
 def _run_one_target(
     d,
     username: str,
@@ -6910,7 +6956,27 @@ def _run_one_target(
                         },
                     )
 
-        follow_out = perform_follow_safe(d, username, pkg)
+        direct_prepare = None
+        if account_id or supabase_mode:
+            bound = _x05_execution(_CERTIFIED_RUNTIME_IDENTITY, _CURRENT_RUN_REQUEST_ID, run_id, 1)
+            try:
+                inputs = supabase_client.get_follow_runtime_cap_inputs(account_id)
+            except Exception:
+                inputs = {}
+            initial = _RUNTIME_FOLLOW_COUNT
+            allowance = _resolve_managed_follow_budget(supabase_mode, account_id, inputs, initial)
+            absolute = initial + allowance["effective_follow_max"]
+            ticket = _x05_check(bound, account_id, inputs, initial, absolute)
+            if ticket is None:
+                return _follow_fail_emit(35, "x05_follow_closed", {"safe_to_tap": False})
+
+            def direct_prepare(payload):
+                if payload.get("safe_to_tap") is not True or payload.get("follow_control_selected") is not True:
+                    return None
+                return _x05_check(bound, account_id, inputs, initial, absolute,
+                                  recipient=username, admitted=ticket)
+
+        follow_out = perform_follow_safe(d, username, pkg, prepare_before_follow_tap=direct_prepare)
         _flush_follow_events(list(follow_out.get("events") or []))
 
         if not follow_out.get("ok"):
@@ -14079,21 +14145,8 @@ def _run_followers_list_engine_session(
             )
             follow_runtime_inputs = {}
     session_follow_count_at_entry = int(_RUNTIME_FOLLOW_COUNT)
-    follow_limits = resolve_follow_runtime_limits(
-        managed_account=bool(supabase_mode or account_id),
-        follows_done_today=follow_runtime_inputs.get("follows_done_today"),
-        managed_session_ceiling=follow_runtime_inputs.get("follow_session_ceiling"),
-        session_consumed=session_follow_count_at_entry,
-        db_follow_per_session_limit=follow_runtime_inputs.get("db_follow_per_session_limit"),
-        db_max_follow_per_run=follow_runtime_inputs.get("db_max_follow_per_run"),
-        account_follow_day_cap=follow_runtime_inputs.get("max_actions_per_day_from_db"),
-        follow_day_remaining_today=follow_runtime_inputs.get("follow_day_remaining_today"),
-        package_follow_day_cap=follow_runtime_inputs.get("package_follow_day_cap"),
-        package_follow_session_cap=follow_runtime_inputs.get("package_follow_session_cap"),
-        warmup_follow_day_cap=follow_runtime_inputs.get("warmup_follow_day_cap"),
-        ops_hard_day_cap=getattr(config, "FOLLOW_HARD_MAX_PER_DAY", 0),
-        ops_hard_session_cap=getattr(config, "FOLLOW_HARD_MAX_PER_SESSION", 0),
-    )
+    follow_limits = _resolve_managed_follow_budget(
+        supabase_mode, account_id, follow_runtime_inputs, session_follow_count_at_entry)
     day_end = follow_runtime_inputs.get("follow_day_end_epoch")
 
     def _follow_window_closed() -> bool:
@@ -14899,6 +14952,19 @@ def _run_followers_list_engine_session(
         log("warning", "follow_projection_unavailable_or_exhausted", phase="before_selection")
         _mark_global_follow_cap_reached(phase="before_selection")
         return 0
+
+    _x05_managed = bool(account_id or supabase_mode)
+    _x05_identity = _x05_ticket = None
+    if _x05_managed:
+        _x05_identity = _x05_execution(worker_runtime_identity or _CERTIFIED_RUNTIME_IDENTITY,
+                                        run_request_id, run_id, follow60_attempt_id)
+        if not _follow_window_closed():
+            _x05_ticket = _x05_check(_x05_identity, account_id, follow_runtime_inputs,
+                                     session_follow_count_at_entry, _follow_max_per_run)
+        if _x05_ticket is None:
+            _publish_followers_session_summary(follow_session_outcome="partial_resumable",
+                                               follow_stop_reason="x05_follow_closed", exit_code=0)
+            return 0
 
     _followers_iter_attr = getattr(config, "FOLLOWERS_LIST_MAX_ITERATIONS_PER_RUN", None)
     _publish_followers_session_summary(
@@ -23201,10 +23267,22 @@ def _run_followers_list_engine_session(
                     )
                     return intent
 
-                _prepare_before_tap = (
-                    _prepare_follow_persistence_before_tap
-                    if _follow_persistence_intent_enabled_for_account(account_id)
-                    else None
+                _journal_required = _follow_persistence_intent_enabled_for_account(account_id)
+
+                def _x05_before_tap(payload):
+                    if (_follow_window_closed() or payload.get("safe_to_tap") is not True
+                            or payload.get("follow_control_selected") is not True):
+                        return None
+                    # A lost response leaves the reservation pending. Never retry a tap.
+                    if _x05_check(_x05_identity, account_id, follow_runtime_inputs,
+                                  session_follow_count_at_entry, _follow_max_per_run,
+                                  recipient=follower_un, admitted=_x05_ticket) is None:
+                        return None
+                    prepared = _prepare_follow_persistence_before_tap(payload) if _journal_required else True
+                    return None if _follow_window_closed() else prepared
+
+                _prepare_before_tap = _x05_before_tap if _x05_managed else (
+                    _prepare_follow_persistence_before_tap if _journal_required else None
                 )
 
                 def _mark_follow_tap_dispatched() -> None:

@@ -111,4 +111,102 @@ class RunnerBoundaryTransportTests(unittest.TestCase):
         self.consume(); self.assertEqual(len(self.acks), 1)
 
 
+
+class X05BoundaryTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import supabase_client as api
+        self.api = api
+        self.ident = SimpleNamespace(worker_sha="a"*40,release_head="a"*40,
+            request_id="q",run_id="r",attempt_id=1,runtime_root_ok=True)
+        day = api.sast_business_day_window()[0]
+        self.obs = dict(account_id="a",tenant_id="client",epoch="epoch",postmaster="boot",
+                        business_day=day,day_cap=50,session_cap=25,verified=1,fleet=None)
+        self.proof = dict(schema="X05_REOPEN_V1",worker_sha=self.ident.worker_sha,
+            registry_sha256="b"*64,observation=self.obs,previous_day_cap=20,
+            previous_session_cap=8,previous_remaining=19)
+        self.calls = []
+        def send(method,name,**kw):
+            self.assertEqual((method,name,kw["max_retries"]),("POST","rpc/x05_follow_boundary_v1",0))
+            v=kw["body"]["p_input"]
+            self.calls.append(v)
+            return dict(v,ok=True,epoch=self.obs["epoch"],business_day=day)
+        def replace(name,**kw):
+            control=patch.object(api,name,**kw)
+            self.addCleanup(control.stop)
+            return control.start()
+        replace("log")
+        self.witness=replace("_x05_witness",return_value=self.proof)
+        self.fleet=replace("fleet_follow_boundary_local_v1",return_value=None)
+        self.rpc=replace("_request_json",side_effect=send)
+
+    def check(self,**extra):
+        values=dict(identity=self.ident,account_id="a",request_id="q",run_id="r",
+                    spent=1,session_spent=3,remaining=100)
+        return self.api.x05_follow_boundary(**dict(values,**extra))
+
+    def test_both_boundaries_with_and_without_local_fleet(self):
+        for fleet in [None,dict(revision=7,remaining=2)]:
+            self.obs["fleet"]=None if fleet is None else dict(revision=7)
+            self.fleet.return_value=fleet
+            entry=self.check()
+            self.assertTrue(entry)
+            self.assertTrue(self.check(admitted=entry,recipient="target"))
+            self.assertEqual(self.calls[-1]["remaining"],2 if fleet else 5)
+            self.assertNotEqual(self.calls[-2]["nonce"],self.calls[-1]["nonce"])
+
+    def test_no_bootstrap_from_missing_or_stale_state(self):
+        for k,v in [("tenant_id",None),("account_id","B"),("epoch",""),("postmaster",None),
+                    ("business_day","2000-01-01"),("verified",2),("session_cap",None),("day_cap",True)]:
+            self.witness.return_value=dict(self.proof,observation=dict(self.obs,**{k:v}))
+            self.assertIsNone(self.check())
+        self.witness.side_effect=FileNotFoundError()
+        self.assertIsNone(self.check())
+        self.rpc.assert_not_called()
+
+    def test_no_tap_with_changed_proof_or_lease(self):
+        entry=self.check()
+        self.assertTrue(entry)
+        self.witness.return_value=dict(self.proof,observation=dict(self.obs,epoch="successor"))
+        self.assertIsNone(self.check(recipient="target",admitted=entry))
+        self.assertIsNone(self.check(recipient="target"))
+        self.witness.return_value=self.proof
+        for name in (None, "", 1, "   "):
+            self.assertIsNone(self.check(recipient=name,admitted=entry))
+        self.ident.attempt_id=2
+        self.assertIsNone(self.check(recipient="target",admitted=entry))
+        self.assertEqual(len(self.calls),1)
+
+    def test_rpc_loss_mismatch_and_rotation_after_claim(self):
+        entry=self.check()
+        self.witness.side_effect=[self.proof,dict(self.proof,previous_remaining=18)]
+        self.assertIsNone(self.check(recipient="target",admitted=entry))
+        self.witness.side_effect=None
+        for result in [TimeoutError(),{},dict(ok=True,remaining=5),self.calls[-1]]:
+            self.rpc.side_effect=[result]
+            self.assertIsNone(self.check(recipient="target",admitted=entry))
+        self.assertEqual(self.rpc.call_count,6)
+
+    def test_ambiguous_and_fleet_hold(self):
+        for change in [dict(remaining=0),dict(session_spent=8),dict(spent=20),dict(spent=None),
+                       dict(request_id="old"),dict(run_id="old"),dict(session_spent=False)]:
+            self.assertIsNone(self.check(**change))
+        self.obs["fleet"]={"revision":9}
+        for override in [None,dict(revision=8,remaining=40),dict(revision=9,remaining=0)]:
+            self.fleet.return_value=override
+            self.assertIsNone(self.check())
+        self.rpc.assert_not_called()
+
+    def test_no_unprotected_managed_dispatch_site(self):
+        from pathlib import Path
+        import ast
+        tree=ast.parse((Path(__file__).resolve().parents[1]/"runner.py").read_bytes())
+        calls=[node for node in ast.walk(tree) if isinstance(node,ast.Call) and
+               getattr(node.func,"id","")=="perform_follow_safe"]
+        self.assertEqual(len(calls),2)
+        for call in calls:
+            self.assertTrue(any(k.arg=="prepare_before_follow_tap" for k in call.keywords))
+
+
 if __name__ == '__main__': unittest.main()
