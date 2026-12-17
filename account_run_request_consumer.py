@@ -1288,6 +1288,12 @@ def _build_login_provisioner_command(
     device_id = str(meta.get("device_id") or "").strip()
     if device_id:
         cmd.extend(["--device-id", device_id])
+    if normalized_run_type == "login_provisioning" and not observation and (
+        meta.get("source_surface") == "instagram_client_connect"
+        or (not meta.get("source_surface") and meta.get("source") == "client_connect_enqueue"
+            and not meta.get("assistance_action_id"))
+    ):
+        cmd.append("--single-attempt")
     if normalized_run_type == "login_email_code_resume":
         cmd.append("--resume-email-code-from-action")
         action_id = str(meta.get("action_id") or meta.get("verification_action_id") or "").strip()
@@ -1672,6 +1678,11 @@ def _safe_login_provisioner_summary_for_audit(run_id: str | None) -> dict[str, A
         "final_terminal_screen",
         "post_submit_screens",
         "submit_executed",
+        "single_attempt",
+        "submit_attempt_count",
+        "retry_count",
+        "username_input_confirmed",
+        "expected_identity_verified",
         "would_submit_password",
         "login_form_empty_detected",
         "login_form_after_join_landing_detected",
@@ -4254,6 +4265,8 @@ def _handle_claimed_request(cfg: DispatcherConfig, request: dict[str, Any]) -> N
         **protection_metadata,
     }
     login_binding: dict[str, Any] | None = None
+    if run_type == "login_provisioning" and request.get("source_surface"):
+        request_metadata["source_surface"] = request["source_surface"]
     if "manual_profile_observation" in request_metadata or request.get("source_surface") == "botapp_manual_profile_observation":
         identity = _CERTIFIED_RUNTIME_IDENTITY
         if (request_metadata.get("manual_profile_observation") != "v1"

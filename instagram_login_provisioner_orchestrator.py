@@ -69,6 +69,7 @@ TRANSIENT_RETRY_FAILURES = {
     "ambiguous_login_form",
     "post_submit_dump_failed",
     "input_failed",
+    "username_input_dispatch_failed",
     "submit_failed",
 }
 
@@ -559,7 +560,7 @@ def run_login_provisioning_flow(
             timer=timer,
         )
         screen_preparation_metadata["app_start_ok"] = app_start_result["ok"]
-        if not app_start_result["ok"]:
+        if not app_start_result["ok"] and max_retries:
             retry_result = _retry_app_start_once(
                 d,
                 package_name=safe_package_name,
@@ -570,12 +571,13 @@ def run_login_provisioning_flow(
             screen_preparation_metadata.update(retry_result["metadata"])
             screen_preparation_metadata["app_start_ok"] = retry_result["ok"]
         if not screen_preparation_metadata["app_start_ok"]:
+            start_failure = "app_start_failed_after_retry" if max_retries else "app_start_failed"
             return _finalize(
                 ok=False,
                 completed=False,
                 final_outcome="unknown",
-                reason="app_start_failed_after_retry",
-                failure_reason="app_start_failed_after_retry",
+                reason=start_failure,
+                failure_reason=start_failure,
                 final_login_status="logged_out",
                 final_provisioning_status="login_pending",
                 final_onboarding_status="credentials_required",
@@ -652,7 +654,7 @@ def run_login_provisioning_flow(
                 "startup_settling_used": bool(startup_observation["observation_count"] > 1),
             }
         )
-        if _startup_retry_needed(startup_observation):
+        if max_retries and _startup_retry_needed(startup_observation):
             retry_result = _retry_app_start_once(
                 d,
                 package_name=safe_package_name,
@@ -2494,6 +2496,7 @@ def run_login_provisioning_flow(
         expected_username=safe_expected_username,
         password=credentials["password"],
         signals=signals,
+        single_attempt=max_retries == 0,
         post_submit_timeout_ms=post_submit_timeout_ms,
         timer=timer,
         auth_forensics=auth_forensics,
@@ -5045,6 +5048,7 @@ def _execute_password_form(
     post_submit_timeout_ms: Optional[int],
     timer: Timer,
     auth_forensics: AuthForensicsTrace | None = None,
+    single_attempt: bool = False,
 ) -> Any:
     start = timer()
     result = execute_login_form_credentials(
@@ -5052,6 +5056,7 @@ def _execute_password_form(
         expected_username=expected_username,
         password=password,
         prevalidated_signals=signals,
+        single_attempt=single_attempt,
         post_submit_wait_ms=0,
         post_submit_timeout_ms=post_submit_timeout_ms,
         auth_forensics=auth_forensics,
@@ -5094,6 +5099,7 @@ def _safe_password_result_metadata(result: Any) -> dict[str, Any]:
             "password_required_retry_count",
             "password_refill_attempted",
             "second_submit_executed",
+            "submit_attempt_count",
             "password_submit_result",
             "post_submit_observation_count",
             "post_submit_wait_total_ms",
@@ -5414,17 +5420,27 @@ def _finalize(
         dict(extra_metadata or {}),
         final_outcome=final_outcome,
     )
-    expected_identity = _normalize_identity_username(extra_metadata.get("expected_username"))
-    actual_identity = _normalize_identity_username(extra_metadata.get("actual_logged_in_username"))
-    if (
-        ok
-        and completed
-        and final_outcome == LoginProbeOutcome.CONNECTED.value
-        and expected_identity
-        and actual_identity == expected_identity
-    ):
-        extra_metadata.setdefault("expected_identity_verified", True)
-        extra_metadata.setdefault("identity_verification_status", "verified")
+    # Never infer verifier success from two matching fields in a receipt.
+    if ok and completed and account_id and final_outcome == LoginProbeOutcome.CONNECTED.value:
+        requested = _normalize_identity_username(expected_username)
+        if not (
+            requested
+            and extra_metadata.get("expected_identity_verified") is True
+            and extra_metadata.get("profile_opened") is True
+            and _normalize_identity_username(extra_metadata.get("expected_username")) == requested
+            and _normalize_identity_username(extra_metadata.get("actual_logged_in_username")) == requested
+        ):
+            ok = should_publish_status = False
+            final_outcome = "identity_verification_failed"
+            failure_reason = reason = "expected_identity_not_proven"
+            final_login_status = "logged_out"
+            final_provisioning_status = "login_pending"
+            final_onboarding_status = "credentials_submitted"
+            extra_metadata.update(
+                expected_username=expected_username, expected_identity_verified=False,
+                identity_verification_status="failed", identity_verification_failure_reason=failure_reason,
+                client_finalization_eligible=False,
+            )
     publish_payload = _publish_payload(
         account_id=account_id,
         final_login_status=final_login_status,
@@ -5789,7 +5805,7 @@ def _canonical_post_auth_identity_handoff(
         run_type=run_type,
         extra_metadata=extra_metadata,
     )
-    identity_metadata = _connected_identity_safe_metadata(identity_result)
+    identity_metadata = _connected_identity_safe_metadata(identity_result, expected_username)
     merged_metadata = {
         **dict(extra_metadata or {}),
         **identity_metadata,
@@ -5804,7 +5820,7 @@ def _canonical_post_auth_identity_handoff(
     )
 
 
-def _connected_identity_safe_metadata(result: Any) -> dict[str, Any]:
+def _connected_identity_safe_metadata(result: Any, requested_username: str) -> dict[str, Any]:
     if hasattr(result, "to_dict") and callable(result.to_dict):
         raw = result.to_dict()
     elif isinstance(result, dict):
@@ -5818,21 +5834,26 @@ def _connected_identity_safe_metadata(result: Any) -> dict[str, Any]:
             "verification_method": getattr(result, "verification_method", ""),
             "identity_evidence": getattr(result, "identity_evidence", ""),
         }
-    expected = _safe_public_text(raw.get("expected_account_username"))
+    expected = _safe_public_text(requested_username)
+    verifier_target = _normalize_identity_username(raw.get("expected_account_username"))
     actual = _safe_public_text(raw.get("actual_logged_in_username"))
     normalized_expected = _normalize_identity_username(expected)
     normalized_actual = _normalize_identity_username(actual)
     raw_meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
-    profile_opened = raw.get("profile_opened") is True or raw_meta.get("profile_opened") is True
+    profile_proofs = [part["profile_opened"] for part in (raw, raw_meta) if "profile_opened" in part]
+    profile_opened = bool(profile_proofs) and all(proof is True for proof in profile_proofs)
     verified = (
-        bool(raw.get("ok"))
+        raw.get("ok") is True
         and bool(normalized_expected)
+        and verifier_target == normalized_expected
         and normalized_actual == normalized_expected
         and profile_opened
     )
     failure_reason = _safe_public_text(raw.get("failure_reason"))
     if not verified and not failure_reason:
-        if normalized_actual and normalized_actual != normalized_expected:
+        if verifier_target != normalized_expected:
+            failure_reason = "expected_identity_not_proven"
+        elif normalized_actual and normalized_actual != normalized_expected:
             failure_reason = "active_instagram_account_mismatch"
         elif not profile_opened:
             failure_reason = "own_profile_not_opened"
@@ -6579,7 +6600,7 @@ def run_email_code_resume_flow(
             run_type=safe_run_type,
             extra_metadata=resume_extra_base,
         )
-        identity_metadata = _connected_identity_safe_metadata(identity_result)
+        identity_metadata = _connected_identity_safe_metadata(identity_result, safe_expected_username)
         if identity_metadata.get("expected_identity_verified") is not True:
             identity_failure_reason = str(
                 identity_metadata.get("identity_verification_failure_reason")

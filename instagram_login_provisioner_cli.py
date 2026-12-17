@@ -22,6 +22,7 @@ from instagram_login_ui_probe import extract_login_screen_signals_from_hierarchy
 from instagram_login_provisioner_orchestrator import (
     DEFAULT_INSTAGRAM_PACKAGE_NAME,
     DEFAULT_POST_APP_START_WAIT_MS,
+    MAX_RETRY_ATTEMPTS,
     POST_EMAIL_CODE_PASSWORD_SCREENS,
     publish_observed_manual_profile,
     run_email_code_resume_flow,
@@ -123,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run", action="store_true", help="Route/prepare only; do not load Vault or submit.")
     parser.add_argument("--no-submit", action="store_true", help="Alias for --dry-run.")
+    parser.add_argument("--single-attempt", action="store_true", help="Prevent automatic login replay.")
     parser.add_argument("--publish", action="store_true", help="Explicitly allow controlled backend status publish.")
     parser.add_argument("--no-publish", action="store_true", help="Force status publishing disabled.")
     parser.add_argument("--run-id", default="", help="Optional safe run id. Defaults to a generated UUID.")
@@ -253,6 +255,7 @@ def run_cli_command(
         credentials_getter=getter,
         previous_account_lifecycle_lookup=previous_account_lifecycle_lookup,
         operator_smoke_active_account_username=operator_smoke_active_username or None,
+        max_retry_attempts=0 if getattr(args, "single_attempt", False) else MAX_RETRY_ATTEMPTS,
         publish_enabled=publish_enabled,
         publisher=publisher,
         dry_run=bool(args.dry_run or args.no_submit or args.observe_current_screen_only),
@@ -1113,6 +1116,9 @@ def _safe_summary_from_result(result: Any, *, args: argparse.Namespace, run_id: 
         "password_field_focused_before_input": bool(password_result.get("password_field_focused_before_input")),
         "password_field_non_empty_confirmed": _password_non_empty_confirmed(password_result),
         "submit_executed": submit_executed,
+        "expected_identity_verified": metadata.get("expected_identity_verified") is True,
+        "single_attempt": bool(getattr(args, "single_attempt", False)),
+        "submit_attempt_count": password_result.get("submit_attempt_count"),
         "password_required_dialog_detected": bool(password_result.get("password_required_dialog_detected")),
         "post_submit_observation_count": int(password_result.get("post_submit_observation_count") or 0),
         "post_submit_wait_total_ms": int(password_result.get("post_submit_wait_total_ms") or 0),

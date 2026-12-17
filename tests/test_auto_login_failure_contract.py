@@ -29,6 +29,17 @@ class AutoLoginFailureContractTest(unittest.TestCase):
 
         self.assertTrue(contract.retryable)
 
+    def test_unconfirmed_focus_and_uncertain_click_remain_operator_only(self):
+        for reason, code in (
+            ("password_field_not_focusable", "credential_input_focus_unconfirmed"),
+            ("login_submit_outcome_uncertain", "login_submit_outcome_uncertain"),
+            ("username_readback_conflict", "username_readback_conflict"),
+        ):
+            result = normalize_auto_login_failure(reason)
+            self.assertFalse(result.retryable)
+            self.assertEqual(result.persisted_error_code, code)
+            self.assertFalse(normalize_auto_login_failure(code).retryable)
+
     def test_unknown_reason_uses_safe_fallback(self) -> None:
         contract = normalize_auto_login_failure("some_new_worker_failure")
 
@@ -86,12 +97,16 @@ class AutoLoginFailureContractTest(unittest.TestCase):
     def test_field_unknowns_do_not_become_credentials_rejected(self) -> None:
         for reason in (
             "login_submit_username_not_exact",
-            "screen_preparation_failed_after_startup_settling",
+            "username_readback_unavailable",
+            "username_input_not_persisted",
+            "username_continuation_not_exact",
         ):
             with self.subTest(reason=reason):
                 contract = normalize_auto_login_failure(reason)
-                self.assertEqual(contract.persisted_error_code, FALLBACK_ERROR_CODE)
-                self.assertNotEqual(contract.persisted_error_code, "instagram_credentials_rejected")
+                self.assertEqual(contract.persisted_error_code, reason)
+                self.assertFalse(contract.retryable)
+        unknown = normalize_auto_login_failure("screen_preparation_failed_after_startup_settling")
+        self.assertEqual(unknown.persisted_error_code, FALLBACK_ERROR_CODE)
 
     def test_app_instance_mismatch_notification_states_no_credentials_entered(self) -> None:
         contract = normalize_auto_login_failure("assigned_instagram_app_instance_mismatch")
