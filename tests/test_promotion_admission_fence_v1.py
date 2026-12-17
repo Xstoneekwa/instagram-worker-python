@@ -75,3 +75,29 @@ class PromotionFenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class DispatchSessionEntryTests(unittest.TestCase):
+    def test_both_modes_stop_before_work_without_independent_handoff(self):
+        import account_run_request_consumer as consumer
+        identity = mock.Mock(worker_sha="a"*40, runtime_root_ok=True, release_head="a"*40)
+        cfg=mock.Mock(enabled=True,launch_enabled=True,health_only=False,worker_id="worker")
+        with mock.patch.object(consumer,'resolve_worker_runtime_identity',return_value=identity), \
+             mock.patch.object(consumer,'bind_worker_runtime_identity',return_value=identity), \
+             mock.patch.object(consumer,'export_worker_runtime_identity'), \
+             mock.patch.object(consumer,'verify_runtime_integrity',return_value={"ok":True}), \
+             mock.patch.object(consumer,'load_dispatcher_config',return_value=cfg), \
+             mock.patch.object(consumer,'_CERTIFIED_RUNTIME_IDENTITY',None), \
+             mock.patch.object(consumer,'log'), \
+             mock.patch.object(consumer.supabase_client,'bind_dispatch_session',side_effect=RuntimeError) as bind, \
+             mock.patch.object(consumer,'run_forever') as loop, \
+             mock.patch.object(consumer,'run_once') as once:
+            for args in (['--once'],['serve']):
+                self.assertEqual(consumer.main(args),5)
+            self.assertEqual(bind.call_count,2)
+            loop.assert_not_called()
+            once.assert_not_called()
+            cfg.health_only=True
+            loop.return_value=0
+            self.assertEqual(consumer.main(['serve']),0)
+            self.assertEqual(bind.call_count,2)
+            loop.assert_called_once()

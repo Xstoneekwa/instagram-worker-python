@@ -27,7 +27,13 @@ from instagram_credentials_runtime_access import (
     revealed_value_blocked_for_injection,
 )
 from instagram_login_status_classifier import LoginProbeOutcome, clean_login_probe_metadata
-from instagram_login_ui_probe import extract_login_screen_signals_from_hierarchy, probe_login_ui_from_hierarchy
+from instagram_login_ui_probe import (
+    extract_login_screen_signals_from_hierarchy,
+    probe_login_ui_from_hierarchy,
+    read_login_continuation_username,
+    read_login_password_editable_empty,
+    read_login_username_editable_text,
+)
 from instagram_save_login_info_prompt import dismiss_save_login_info_prompt_once
 from auto_login_auth_forensics import AuthForensicsTrace
 
@@ -58,6 +64,11 @@ PASSWORD_CONFIRM_SETTLE_MS = 150
 LOGIN_FORM_EVENT_SETTLE_MS = 250
 USERNAME_INPUT_FAILURE_REASONS = {
     "username_input_failed",
+    "username_readback_unavailable",
+    "username_readback_conflict",
+    "username_input_not_persisted",
+    "username_input_dispatch_failed",
+    "username_continuation_not_exact",
     "username_clear_failed",
     "username_still_prefilled_after_input",
     "username_field_not_found",
@@ -174,12 +185,11 @@ def advance_login_username_step(
         d,
         username_target["target"],
         username,
-        prefilled_username_mode=bool(signals.get("prefilled_username")),
-        prefilled_username=str(signals.get("prefilled_username") or ""),
+        username_step=True,
         sleeper=sleeper,
         warnings=warnings,
     )
-    if username_result.get("username_input_confirmed") == "false":
+    if username_result["username_input_confirmed"] != "true":
         reason = str(username_result.get("username_input_result") or "username_input_failed")
         return LoginUsernameStepExecutionResult(False, False, reason, reason)
 
@@ -258,6 +268,7 @@ def execute_login_form_credentials(
     post_submit_wait_ms: int = 1000,
     dump_after_submit: bool = True,
     max_password_required_retry: int = MAX_PASSWORD_REQUIRED_RETRY,
+    single_attempt: bool = False,
     max_post_submit_observations: int = DEFAULT_POST_SUBMIT_OBSERVATIONS,
     post_submit_observation_interval_ms: int = DEFAULT_POST_SUBMIT_INTERVAL_MS,
     post_submit_timeout_ms: Optional[int] = None,
@@ -276,6 +287,7 @@ def execute_login_form_credentials(
         post_submit_wait_ms=post_submit_wait_ms,
         dump_after_submit=dump_after_submit,
         max_password_required_retry=max_password_required_retry,
+        single_attempt=single_attempt,
         max_post_submit_observations=max_post_submit_observations,
         post_submit_observation_interval_ms=post_submit_observation_interval_ms,
         post_submit_timeout_ms=post_submit_timeout_ms,
@@ -284,6 +296,7 @@ def execute_login_form_credentials(
         auth_forensics=trace,
     )
     metadata = dict(result.safe_metadata or {})
+    metadata["submit_attempt_count"] = result.warnings.count("login_submit_attempted")
     metadata["auth_forensics"] = trace.snapshot(
         terminal_outcome=str(result.post_submit_outcome or result.failure_reason or result.reason or "")
     )
@@ -299,6 +312,7 @@ def _execute_login_form_credentials_impl(
     post_submit_wait_ms: int = 1000,
     dump_after_submit: bool = True,
     max_password_required_retry: int = MAX_PASSWORD_REQUIRED_RETRY,
+    single_attempt: bool = False,
     max_post_submit_observations: int = DEFAULT_POST_SUBMIT_OBSERVATIONS,
     post_submit_observation_interval_ms: int = DEFAULT_POST_SUBMIT_INTERVAL_MS,
     post_submit_timeout_ms: Optional[int] = None,
@@ -361,7 +375,7 @@ def _execute_login_form_credentials_impl(
 
     password_only_mode = _is_password_only_mode(prevalidated_signals)
     prefilled_username_mode = _is_prefilled_username_mode(prevalidated_signals)
-    overlay_recovery_allowed = _overlay_recovery_allowed(prevalidated_signals)
+    overlay_recovery_allowed = not single_attempt and _overlay_recovery_allowed(prevalidated_signals)
     password_required_retry_count = 0
     password_required_dialog_detected = False
     password_required_retry_attempted = False
@@ -412,6 +426,7 @@ def _execute_login_form_credentials_impl(
     submit_tapped = False
 
     username_input_started = timer()
+    password_input_started = False
     try:
         if not password_only_mode:
             auth_forensics.record("USERNAME_INPUT_START", attempt=1)
@@ -420,7 +435,6 @@ def _execute_login_form_credentials_impl(
                 targets["username"],
                 username,
                 prefilled_username_mode=prefilled_username_mode,
-                prefilled_username=str((prevalidated_signals or {}).get("prefilled_username") or ""),
                 sleeper=sleeper,
                 warnings=warnings,
             )
@@ -431,12 +445,17 @@ def _execute_login_form_credentials_impl(
             username_clear_method = str(username_result.get("username_clear_method") or "")
             username_input_method = str(username_result.get("username_input_method") or "")
             username_placeholder_ignored = bool(username_result.get("username_placeholder_ignored"))
-            username_entered = username_input_result in {"username_input_confirmed", "username_input_assumed"}
+            username_entered = username_input_confirmed == "true"
             if username_entered:
                 warnings.append("username_field_fill_sent")
             if not username_entered:
                 raise RuntimeError(username_input_result or "username_input_failed")
-            auth_forensics.record("USERNAME_INPUT_END", attempt=1, confirmed=bool(username_entered))
+            auth_forensics.record("USERNAME_INPUT_END", attempt=1, confirmed=True)
+        else:
+            identity_failure = _fresh_username_failure(d, username, password_only_mode=True)
+            if identity_failure:
+                raise RuntimeError(identity_failure)
+            warnings.append("username_continuation_confirmed")
 
         try:
             revealed_password = password.reveal_for_login_executor()
@@ -451,7 +470,11 @@ def _execute_login_form_credentials_impl(
 
         auth_forensics.record("PASSWORD_INPUT_START", attempt=1)
         start = timer()
-        input_result = _input_password_robust(d, targets["password"], revealed_password, warnings)
+        password_input_started = True
+        input_result = _input_password_robust(
+            d, targets["password"], revealed_password, warnings,
+            expected_username=username, password_only_mode=password_only_mode,
+        )
         password_input_method_used = input_result["input_method_used"]
         password_input_method = str(input_result.get("password_input_method") or password_input_method_used)
         password_input_result = str(input_result.get("password_input_result") or "")
@@ -472,10 +495,13 @@ def _execute_login_form_credentials_impl(
         failure_reason = str(exc) if str(exc) in {
             "input_failed",
             *USERNAME_INPUT_FAILURE_REASONS,
+            "password_field_not_focusable",
             "password_secret_invalid",
             "password_secret_missing",
             "blocked_secret_payload_shape",
-        } else (password_input_failure_reason or username_input_result or "input_failed")
+        } else (password_input_failure_reason or "input_failed")
+        if password_input_started:
+            _clear_abandoned_password(d, password_only_mode, warnings)
         timings["username_input_ms"] = _elapsed_ms(username_input_started, timer())
         timings["total_ms"] = _elapsed_ms(total_start, timer())
         return _result(
@@ -512,6 +538,7 @@ def _execute_login_form_credentials_impl(
             timings["username_input_ms"] = _elapsed_ms(username_input_started, timer())
 
     if password_field_non_empty_confirmed == "false":
+        _clear_abandoned_password(d, password_only_mode, warnings)
         timings["total_ms"] = _elapsed_ms(total_start, timer())
         return _result(
             ok=False,
@@ -538,20 +565,31 @@ def _execute_login_form_credentials_impl(
             username_input_result=username_input_result,
         )
 
-    fresh_submit = _resolve_fresh_login_submit_target(
-        d,
-        expected_username=username,
-        password_only_mode=password_only_mode,
-        prefilled_username=str((prevalidated_signals or {}).get("prefilled_username") or ""),
-        password_field_proof=str((prevalidated_signals or {}).get("password_field_proof") or ""),
-        sleeper=sleeper,
-        warnings=warnings,
-    )
+    def tap_login_button(button: Any) -> None:
+        # The native click may reach the app even when the transport raises.
+        if single_attempt and "login_submit_attempted" in warnings:
+            raise RuntimeError("login_submit_budget_exhausted")
+        warnings.append("login_submit_attempted")
+        _click_target(button)
+
+    def resolve_submit() -> dict[str, Any]:
+        return _resolve_fresh_login_submit_target(
+            d,
+            expected_username=username,
+            password_only_mode=password_only_mode,
+            prefilled_username=str((prevalidated_signals or {}).get("prefilled_username") or ""),
+            password_field_proof=str((prevalidated_signals or {}).get("password_field_proof") or ""),
+            sleeper=sleeper,
+            warnings=warnings,
+        )
+
+    fresh_submit = resolve_submit()
     field_content_stable_before_submit = bool(fresh_submit.get("field_content_stable_before_submit"))
     autofill_interference_detected = bool(fresh_submit.get("autofill_interference_detected"))
     fresh_xml_before_tap = bool(fresh_submit.get("fresh_xml_before_tap"))
     form_events_settled = bool(fresh_submit.get("form_events_settled"))
     if fresh_submit["failure_reason"]:
+        _clear_abandoned_password(d, password_only_mode, warnings)
         timings["total_ms"] = _elapsed_ms(total_start, timer())
         return _result(
             ok=False,
@@ -577,6 +615,10 @@ def _execute_login_form_credentials_impl(
             username_replaced=username_replaced,
             username_input_confirmed=username_input_confirmed,
             username_input_result=username_input_result,
+            username_field_focused_before_input=username_field_focused_before_input,
+            username_clear_method=username_clear_method,
+            username_input_method=username_input_method,
+            username_placeholder_ignored=username_placeholder_ignored,
             field_content_stable_before_submit=field_content_stable_before_submit,
             autofill_interference_detected=autofill_interference_detected,
             fresh_xml_before_tap=fresh_xml_before_tap,
@@ -593,7 +635,7 @@ def _execute_login_form_credentials_impl(
     try:
         auth_forensics.record("LOGIN_SUBMIT_PLANNED", attempt=1)
         start = timer()
-        _click_target(targets["login_button"])
+        tap_login_button(targets["login_button"])
         auth_forensics.mark_submit_tap(attempt=1)
         submit_tapped = True
         warnings.append("login_submit_tap_sent")
@@ -602,19 +644,26 @@ def _execute_login_form_credentials_impl(
     except Exception:
         if overlay_recovery_allowed and _safe_overlay_recovery_once(d, targets, warnings):
             try:
+                fresh_submit = resolve_submit()
+                if fresh_submit["failure_reason"]:
+                    raise RuntimeError(fresh_submit["failure_reason"])
                 start = timer()
-                _click_target(targets["login_button"])
+                tap_login_button(fresh_submit["targets"]["login_button"])
                 auth_forensics.mark_submit_tap(attempt=1)
                 submit_tapped = True
                 timings["submit_tap_ms"] += _elapsed_ms(start, timer())
             except Exception:
+                if fresh_submit["failure_reason"]:
+                    _clear_abandoned_password(d, password_only_mode, warnings)
+                else:
+                    warnings.append("credential_field_cleanup_unverified")
                 timings["total_ms"] = _elapsed_ms(total_start, timer())
                 return _result(
                     ok=False,
                     executed=False,
                     action=ACTION_LOGIN_FORM_SUBMIT,
-                    reason="submit_failed",
-                    failure_reason="submit_failed",
+                    reason=fresh_submit["failure_reason"] or "submit_failed",
+                    failure_reason=fresh_submit["failure_reason"] or "submit_failed",
                     username_entered=username_entered,
                     password_entered=password_entered,
                     submit_tapped=submit_tapped,
@@ -627,13 +676,14 @@ def _execute_login_form_credentials_impl(
                     username_input_result=username_input_result,
                 )
         else:
+            warnings.append("credential_field_cleanup_unverified")
             timings["total_ms"] = _elapsed_ms(total_start, timer())
             return _result(
                 ok=False,
                 executed=False,
                 action=ACTION_LOGIN_FORM_SUBMIT,
-                reason="submit_failed",
-                failure_reason="submit_failed",
+                reason="login_submit_outcome_uncertain" if single_attempt else "submit_failed",
+                failure_reason="login_submit_outcome_uncertain" if single_attempt else "submit_failed",
                 username_entered=username_entered,
                 password_entered=password_entered,
                 submit_tapped=submit_tapped,
@@ -691,46 +741,32 @@ def _execute_login_form_credentials_impl(
             def _recover_returned_login_form_once() -> dict[str, Any]:
                 nonlocal password_refill_attempted, second_submit_executed
                 auth_forensics.record("FORM_REOBSERVED", attempt=2, classified_state="logged_out_return")
-                recovery = _resolve_fresh_login_submit_target(
-                    d,
-                    expected_username=username,
-                    password_only_mode=password_only_mode,
-                    prefilled_username=str((prevalidated_signals or {}).get("prefilled_username") or ""),
-                    password_field_proof=str((prevalidated_signals or {}).get("password_field_proof") or ""),
-                    sleeper=sleeper,
-                    warnings=warnings,
-                )
+                recovery = resolve_submit()
                 if recovery["failure_reason"]:
                     return recovery
-                recovery_targets = dict(recovery["targets"])
-                password_state = _password_field_non_empty_state(recovery_targets["password"])
-                if password_state == "false":
+                recovery_targets = recovery["targets"]
+                if _password_field_non_empty_state(recovery_targets["password"]) == "false":
+                    identity_failure = _fresh_username_failure(d, username, password_only_mode=password_only_mode)
+                    if identity_failure:
+                        return {"failure_reason": identity_failure}
                     password_refill_attempted = True
                     auth_forensics.record("PASSWORD_INPUT_START", attempt=2)
                     refill = _input_password_robust(
-                        d,
-                        recovery_targets["password"],
-                        revealed_password,
-                        warnings,
+                        d, recovery_targets["password"], revealed_password, warnings,
+                        expected_username=username, password_only_mode=password_only_mode,
                     )
                     if not _password_injection_confirmed(refill):
+                        _clear_abandoned_password(d, password_only_mode, warnings)
                         return {"failure_reason": "password_input_not_confirmed"}
                     auth_forensics.record("PASSWORD_INPUT_END", attempt=2, confirmed=True)
-                    recovery = _resolve_fresh_login_submit_target(
-                        d,
-                        expected_username=username,
-                        password_only_mode=password_only_mode,
-                        prefilled_username=str((prevalidated_signals or {}).get("prefilled_username") or ""),
-                        password_field_proof=str((prevalidated_signals or {}).get("password_field_proof") or ""),
-                        sleeper=sleeper,
-                        warnings=warnings,
-                    )
+                    recovery = resolve_submit()
                     if recovery["failure_reason"]:
+                        _clear_abandoned_password(d, password_only_mode, warnings)
                         return recovery
-                    recovery_targets = dict(recovery["targets"])
+                    recovery_targets = recovery["targets"]
                 auth_forensics.record("FIELDS_VALIDATED", attempt=2, field_content_stable=True)
                 auth_forensics.record("LOGIN_SUBMIT_PLANNED", attempt=2)
-                _click_target(recovery_targets["login_button"])
+                tap_login_button(recovery_targets["login_button"])
                 auth_forensics.mark_submit_tap(attempt=2)
                 second_submit_executed = True
                 warnings.append("login_submit_returned_form_recovery_tap_sent")
@@ -746,7 +782,7 @@ def _execute_login_form_credentials_impl(
                 initial_wait_ms=wait_ms,
                 interval_ms=observation_interval_ms,
                 max_observations=observation_limit,
-                returned_login_form_recovery=_recover_returned_login_form_once,
+                returned_login_form_recovery=None if single_attempt else _recover_returned_login_form_once,
                 auth_forensics=auth_forensics,
                 attempt=1,
             )
@@ -803,15 +839,29 @@ def _execute_login_form_credentials_impl(
             post_submit_challenge_type = str(observed.get("challenge_type") or "")
             post_submit_masked_email_present = bool(observed.get("masked_email_present"))
             password_required_dialog_detected = observed["password_required_dialog_present"]
-            if password_required_dialog_detected and max(0, int(max_password_required_retry or 0)) > 0:
+            if password_required_dialog_detected and not single_attempt and max(0, int(max_password_required_retry or 0)) > 0:
                 password_required_retry_attempted = True
                 password_required_retry_count = 1
                 warnings.append("password_required_dialog_retry_once")
                 if _tap_ok_once(d):
+                    retry_guard_failure = ""
                     try:
+                        retry_guard_failure = _fresh_username_failure(d, username, password_only_mode=password_only_mode)
+                        if retry_guard_failure:
+                            raise RuntimeError(retry_guard_failure)
+                        retry_targets = _resolve_login_form_targets(
+                            d, password_only_mode=password_only_mode,
+                            password_field_proof=str((prevalidated_signals or {}).get("password_field_proof") or ""),
+                        )
+                        if retry_targets["failure_reason"]:
+                            retry_guard_failure = retry_targets["failure_reason"]
+                            raise RuntimeError(retry_guard_failure)
                         password_refill_attempted = True
                         start = timer()
-                        input_result = _input_password_robust(d, targets["password"], revealed_password, warnings)
+                        input_result = _input_password_robust(
+                            d, retry_targets["password"], revealed_password, warnings,
+                            expected_username=username, password_only_mode=password_only_mode,
+                        )
                         password_input_method_used = input_result["input_method_used"]
                         password_field_focused_before_input = input_result["password_field_focused_before_input"]
                         input_call_reported_success = input_result["input_call_reported_success"]
@@ -819,13 +869,19 @@ def _execute_login_form_credentials_impl(
                         password_input_failure_reason = input_result["reason"]
                         timings["password_input_ms"] += _elapsed_ms(start, timer())
                         if not input_call_reported_success or password_field_non_empty_confirmed == "false":
+                            _clear_abandoned_password(d, password_only_mode, warnings)
                             failure_reason = "password_input_not_confirmed"
                             post_submit_outcome = "password_input_failed"
                             post_submit_screen_type = "password_input_failed"
                             post_submit_probe_reason = password_input_failure_reason or "password_input_not_confirmed"
                         else:
+                            fresh_retry = resolve_submit()
+                            if fresh_retry["failure_reason"]:
+                                retry_guard_failure = fresh_retry["failure_reason"]
+                                _clear_abandoned_password(d, password_only_mode, warnings)
+                                raise RuntimeError(retry_guard_failure)
                             start = timer()
-                            _click_target(targets["login_button"])
+                            tap_login_button(fresh_retry["targets"]["login_button"])
                             second_submit_executed = True
                             submit_tapped = True
                             timings["submit_tap_ms"] += _elapsed_ms(start, timer())
@@ -946,10 +1002,10 @@ def _execute_login_form_credentials_impl(
                                 post_submit_screen_type = observed["screen_type"]
                                 post_submit_probe_reason = observed["reason"]
                     except Exception:
-                        failure_reason = "password_input_failed"
+                        failure_reason = retry_guard_failure or "password_input_failed"
                         post_submit_outcome = "password_input_failed"
                         post_submit_screen_type = "password_input_failed"
-                        post_submit_probe_reason = "password_required_retry_failed"
+                        post_submit_probe_reason = retry_guard_failure or "password_required_retry_failed"
                 else:
                     failure_reason = "password_input_failed"
                     post_submit_outcome = "password_input_failed"
@@ -1081,9 +1137,11 @@ def _resolve_login_form_targets(
     prefilled_username: str = "",
     password_field_proof: str = "",
 ) -> dict[str, Any]:
-    username = _find_username_target(d, prefilled_username=prefilled_username)
-    if username["failure_reason"] and not (password_only_mode and username["failure_reason"] == "username_field_not_found"):
-        return {"failure_reason": username["failure_reason"]}
+    username = {"target": None, "failure_reason": ""}
+    if not password_only_mode:
+        username = _find_username_target(d, prefilled_username=prefilled_username)
+        if username["failure_reason"]:
+            return {"failure_reason": username["failure_reason"]}
 
     password = _find_password_target(
         d,
@@ -1114,15 +1172,9 @@ def _resolve_login_form_targets(
 
 def _find_username_target(d: Any, *, prefilled_username: str = "") -> dict[str, Any]:
     safe_prefilled = str(prefilled_username or "").strip()
-    if safe_prefilled:
-        edit_text = _find_username_edit_text_target(d)
-        if edit_text["target"] is not None:
-            return edit_text
-
-    if not safe_prefilled:
-        edit_text = _find_username_edit_text_target(d)
-        if edit_text["target"] is not None:
-            return edit_text
+    edit_text = _find_username_edit_text_target(d)
+    if edit_text["target"] is not None or edit_text["failure_reason"] == "ambiguous_login_form":
+        return edit_text
 
     selectors: list[dict[str, str]] = [
         {"text": "Username, email or mobile number"},
@@ -1142,41 +1194,41 @@ def _find_username_target(d: Any, *, prefilled_username: str = "") -> dict[str, 
         tuple(selectors),
         missing_reason="username_field_not_found",
     )
-    if text_match["target"] is not None or text_match["failure_reason"] == "ambiguous_login_form":
-        return text_match
+    if text_match["target"] is not None and _password_target_proof(text_match["target"]):
+        return {"target": None, "failure_reason": "username_field_not_found"}
+    return text_match
 
-    return _find_username_edit_text_target(d)
 
-
-def _find_username_edit_text_target(d: Any) -> dict[str, Any]:
+def _edit_text_candidates(d: Any) -> list[Any] | None:
+    """None means ambiguous. Never infer a field role from its ordinal."""
     try:
         selector = d(className="android.widget.EditText")
     except Exception:
-        return {"target": None, "failure_reason": "username_field_not_found"}
+        return []
+    count = _selector_count(selector)
+    if count > 2:
+        return None
+    try:
+        fields = list(selector.all())
+    except Exception:
+        fields = []
+    if not fields and count:
+        fields = [selector] if count == 1 else [
+            _selector_instance(d, "android.widget.EditText", index) for index in range(count)
+        ]
+    if len(fields) > 2 or (count and len(fields) != count) or any(field is None for field in fields):
+        return None
+    return fields
 
-    candidates: list[Any] = []
-    all_method = getattr(selector, "all", None)
-    if callable(all_method):
-        try:
-            candidates = [item for item in all_method() if item is not None]
-        except Exception:
-            candidates = []
 
+def _find_username_edit_text_target(d: Any) -> dict[str, Any]:
+    candidates = _edit_text_candidates(d)
+    if candidates is None:
+        return {"target": None, "failure_reason": "ambiguous_login_form"}
+    candidates = [candidate for candidate in candidates if not _password_target_proof(candidate)]
     if not candidates:
-        count = _selector_count(selector)
-        if count == 1:
-            candidates = [selector]
-        elif count > 1:
-            index_getter = getattr(selector, "__getitem__", None)
-            if callable(index_getter):
-                try:
-                    candidates = [index_getter(0)]
-                except Exception:
-                    candidates = [selector]
-
-    if not candidates:
         return {"target": None, "failure_reason": "username_field_not_found"}
-    if len(candidates) > 2:
+    if len(candidates) != 1:
         return {"target": None, "failure_reason": "ambiguous_login_form"}
     return {"target": candidates[0], "failure_reason": ""}
 
@@ -1231,11 +1283,8 @@ def _find_password_target(
         if edit_text["failure_reason"] == "ambiguous_login_form":
             return edit_text
     else:
-        edit_text = _find_password_edit_text_target(
-            d,
-            hierarchy_proof=hierarchy_proof,
-        )
-        if edit_text["target"] is not None:
+        edit_text = _find_password_edit_text_target(d)
+        if edit_text["target"] is not None or edit_text["failure_reason"] == "ambiguous_login_form":
             return edit_text
     return _find_unique_target(
         d,
@@ -1249,49 +1298,15 @@ def _find_password_target(
     )
 
 
-def _find_password_edit_text_target(
-    d: Any,
-    *,
-    hierarchy_proof: bool = False,
-) -> dict[str, Any]:
-    try:
-        selector = d(className="android.widget.EditText")
-    except Exception:
-        return {"target": None, "failure_reason": "password_field_not_found"}
-
-    candidates: list[Any] = []
-    all_method = getattr(selector, "all", None)
-    if callable(all_method):
-        try:
-            candidates = [item for item in all_method() if item is not None]
-        except Exception:
-            candidates = []
-
-    if not candidates:
-        count = _selector_count(selector)
-        if count == 1:
-            candidates = [selector]
-
+def _find_password_edit_text_target(d: Any) -> dict[str, Any]:
+    candidates = _edit_text_candidates(d)
+    if candidates is None:
+        return {"target": None, "failure_reason": "ambiguous_login_form"}
     proven = [candidate for candidate in candidates if _password_target_proof(candidate)]
     if len(proven) == 1:
         return {"target": proven[0], "failure_reason": ""}
-    if len(proven) > 1:
+    if len(candidates) > 1:
         return {"target": None, "failure_reason": "ambiguous_login_form"}
-    if len(candidates) >= 2 and hierarchy_proof:
-        return {"target": candidates[1], "failure_reason": ""}
-    if len(candidates) == 1:
-        if _password_target_proof(candidates[0]):
-            return {"target": candidates[0], "failure_reason": ""}
-    count = _selector_count(selector)
-    if count >= 2 and hierarchy_proof:
-        target = _selector_instance(d, "android.widget.EditText", 1)
-        if target is not None:
-            return {"target": target, "failure_reason": ""}
-    elif count == 1:
-        target = _selector_instance(d, "android.widget.EditText", 0)
-        if target is not None:
-            if _password_target_proof(target):
-                return {"target": target, "failure_reason": ""}
     return {"target": None, "failure_reason": "password_field_not_found"}
 
 
@@ -1358,146 +1373,155 @@ def _selector_count(selector: Any) -> int:
     return 0
 
 
+def _username_selector_conflicts(target: Any, expected: str) -> bool:
+    if _password_target_proof(target):
+        return True
+    value = _effective_username_field_text(_target_public_text(target))
+    return bool(value) and _normalize_username(value) != expected
+
+
 def _focus_clear_set_and_confirm_username(
     d: Any,
     target: Any,
     expected_username: str,
     *,
-    prefilled_username_mode: bool,
-    prefilled_username: str = "",
+    prefilled_username_mode: bool = False,
+    username_step: bool = False,
     sleeper: Sleeper,
     warnings: list[str],
 ) -> dict[str, Any]:
-    failure_result = "username_input_failed" if prefilled_username_mode else "input_failed"
-    before_raw = _read_username_field_value(
-        d,
-        target,
-        prefilled_username=prefilled_username,
-        prefer_hierarchy=prefilled_username_mode,
-    )
-    before_effective = _effective_username_field_text(before_raw)
+    expected = _normalize_username(expected_username)
+    before = _fresh_username_text(d, username_step=username_step)
+    if before is None:
+        return _username_input_failure(failure_result="username_readback_unavailable")
+
+    before_effective = _effective_username_field_text(before)
     before_normalized = _normalize_username(before_effective)
-    expected_normalized = _normalize_username(expected_username)
-    username_replaced = bool(
-        prefilled_username_mode
-        and before_normalized
-        and before_normalized != expected_normalized
-    )
-    placeholder_ignored = _is_username_placeholder_text(before_raw)
-    if before_normalized == expected_normalized:
+    placeholder_ignored = _is_username_placeholder_text(before)
+    if before_normalized == expected:
+        if _username_selector_conflicts(target, expected):
+            return _username_input_failure(failure_result="username_readback_conflict")
         return _username_input_success(
             username_replaced=False,
             confirmed="true",
             result="username_input_confirmed",
-            focused_before=_focus_username_target(d, target, warnings),
+            focused_before=None,
             clear_method="already_expected",
             input_method="skipped",
             username_placeholder_ignored=placeholder_ignored,
         )
 
-    focused_before = _focus_username_target(d, target, warnings)
-    clear_method = ""
-    input_method = ""
-
-    if before_effective:
-        clear_method = _clear_username_field(target, warnings)
-        if clear_method == "clear_failed":
-            warnings.append("username_clear_text_failed_trying_set_text")
-    else:
-        clear_method = "skipped_empty_field"
-
-    sleeper(USERNAME_POST_INPUT_SETTLE_MS / 1000.0)
-    after_clear_raw = _read_username_field_value(
-        d,
-        target,
-        prefilled_username=prefilled_username,
-        prefer_hierarchy=prefilled_username_mode,
+    _focus_username_target(d, target, warnings)
+    clear_method = _clear_username_field(target, warnings) if before_effective else "skipped_empty_field"
+    # Focus, dispatch and a fresh editable value are three distinct observations.
+    focused_before = _target_focused(target)
+    input_method = _set_username_field_value(
+        d, target, expected_username, warnings, allow_keyboard=focused_before is True,
     )
-    after_clear_normalized = _normalize_username(_effective_username_field_text(after_clear_raw))
-    if after_clear_normalized == expected_normalized:
-        return _username_input_success(
-            username_replaced=username_replaced,
-            confirmed="true",
-            result="username_input_confirmed",
-            focused_before=focused_before,
-            clear_method=clear_method or "clear_only",
-            input_method="clear_only",
-            username_placeholder_ignored=placeholder_ignored or _is_username_placeholder_text(after_clear_raw),
-        )
-
-    input_method = _set_username_field_value(d, target, expected_username, warnings)
     if not input_method:
-        input_failure = "username_field_not_focusable" if focused_before is False else "username_clear_failed"
-        if not prefilled_username_mode and input_failure == "username_clear_failed":
-            input_failure = failure_result
+        reason = "username_input_failed" if prefilled_username_mode else "username_input_dispatch_failed"
+        if focused_before is False:
+            reason = "username_field_not_focusable"
         return _username_input_failure(
-            failure_result=input_failure,
-            focused_before=focused_before,
-            clear_method=clear_method,
-            input_method="",
+            failure_result=reason, focused_before=focused_before, clear_method=clear_method,
         )
 
     sleeper(USERNAME_POST_INPUT_SETTLE_MS / 1000.0)
-    after_set_direct_raw = _target_public_text(target)
-    after_set_direct_normalized = _normalize_username(_effective_username_field_text(after_set_direct_raw))
-    if after_set_direct_normalized == expected_normalized:
+    observed = _fresh_username_text(d, username_step=username_step)
+    if observed is not None and _normalize_username(observed) != expected and input_method != "set_text":
+        fresh_target = _find_username_target(d)
+        if fresh_target["target"] is not None and _set_target_text_checked(fresh_target["target"], expected_username):
+            target = fresh_target["target"]
+            warnings.append("username_ime_readback_targeted_recovery")
+            input_method = "set_text"
+            sleeper(USERNAME_POST_INPUT_SETTLE_MS / 1000.0)
+            observed = _fresh_username_text(d, username_step=username_step)
+
+    if observed is not None and _normalize_username(observed) == expected:
+        if _username_selector_conflicts(target, expected):
+            return _username_input_failure(failure_result="username_readback_conflict")
         return _username_input_success(
-            username_replaced=username_replaced,
+            username_replaced=bool(before_effective),
             confirmed="true",
             result="username_input_confirmed",
             focused_before=focused_before,
             clear_method=clear_method,
             input_method=input_method,
-            username_placeholder_ignored=placeholder_ignored or _is_username_placeholder_text(after_set_direct_raw),
+            username_placeholder_ignored=placeholder_ignored,
         )
 
-    if prefilled_username_mode or _is_username_placeholder_text(after_set_direct_raw):
-        after_set_hierarchy = _normalize_username(_username_value_from_hierarchy(d))
-        if after_set_hierarchy == expected_normalized:
-            return _username_input_success(
-                username_replaced=username_replaced,
-                confirmed="true",
-                result="username_input_confirmed",
-                focused_before=focused_before,
-                clear_method=clear_method,
-                input_method=input_method,
-                username_placeholder_ignored=placeholder_ignored or _is_username_placeholder_text(after_set_direct_raw),
-            )
-
-    before_is_real_username = _is_valid_instagram_username(before_effective) or (
-        prefilled_username_mode and _is_valid_instagram_username(prefilled_username)
-    )
-    if (
-        after_set_direct_raw
-        and before_is_real_username
-        and after_set_direct_normalized == before_normalized
-        and before_normalized != expected_normalized
-    ):
-        return _username_input_failure(
-            failure_result="username_still_prefilled_after_input",
-            focused_before=focused_before,
-            clear_method=clear_method,
-            input_method=input_method,
-        )
-
-    if input_method:
-        placeholder_sticky = _is_username_placeholder_text(after_set_direct_raw)
-        return _username_input_success(
-            username_replaced=username_replaced,
-            confirmed="unknown",
-            result="username_input_assumed",
-            focused_before=focused_before,
-            clear_method=clear_method,
-            input_method=input_method,
-            username_placeholder_ignored=placeholder_ignored or placeholder_sticky,
-        )
-
+    reason = "username_readback_unavailable" if observed is None else "username_input_not_persisted"
+    if observed and prefilled_username_mode and before_normalized:
+        if _normalize_username(observed) == before_normalized:
+            reason = "username_still_prefilled_after_input"
     return _username_input_failure(
-        failure_result=failure_result,
+        failure_result=reason,
         focused_before=focused_before,
         clear_method=clear_method,
         input_method=input_method,
     )
+
+
+def _current_login_form(d: Any) -> tuple[str, dict[str, Any]] | None:
+    try:
+        hierarchy = _dump_login_submit_hierarchy_once(d)
+    except Exception:
+        return None
+    signals = extract_login_screen_signals_from_hierarchy(hierarchy)
+    if _fresh_submit_conflicting_surface(signals, hierarchy_xml=hierarchy):
+        return None
+    return hierarchy, signals
+
+
+def _fresh_username_text(d: Any, *, username_step: bool = False) -> str | None:
+    form = _current_login_form(d)
+    if form is None:
+        return None
+    hierarchy, signals = form
+    if username_step:
+        if signals.get("has_password_field") or not (signals.get("has_login_button") or signals.get("has_continue_button")):
+            return None
+    elif not signals.get("has_password_field"):
+        return None
+    return read_login_username_editable_text(hierarchy)
+
+
+def _observed_login_username(hierarchy: str, signals: dict[str, Any], *, password_only_mode: bool) -> str:
+    if password_only_mode:
+        if signals.get("screen_type") != "continue_password_only":
+            return ""
+        return read_login_continuation_username(hierarchy, str(signals.get("suggested_username") or ""))
+    if not signals.get("has_password_field"):
+        return ""
+    return _normalize_username(_effective_username_field_text(read_login_username_editable_text(hierarchy)))
+
+
+def _fresh_username_failure(d: Any, expected: str, *, password_only_mode: bool) -> str:
+    form = _current_login_form(d)
+    if form is None:
+        return "username_readback_unavailable"
+    if _observed_login_username(*form, password_only_mode=password_only_mode) == _normalize_username(expected):
+        return ""
+    return "username_continuation_not_exact" if password_only_mode else "username_input_not_persisted"
+
+
+def _clear_abandoned_password(d: Any, password_only_mode: bool, warnings: list[str]) -> None:
+    form = _current_login_form(d)
+    if form is not None and _fresh_submit_login_form_proved(form[1]):
+        empty = read_login_password_editable_empty(form[0])
+        if empty is True:
+            warnings.append("credential_field_empty_at_abandonment")
+            return
+        if empty is False:
+            target = _find_password_target(d, password_only_mode=password_only_mode)["target"]
+            if target is not None and _password_target_proof(target):
+                if _clear_target_text_checked(target) or _set_target_text_checked(target, ""):
+                    after = _current_login_form(d)
+                    if after and _fresh_submit_login_form_proved(after[1]):
+                        if read_login_password_editable_empty(after[0]) is True:
+                            warnings.append("credential_field_cleared_at_abandonment")
+                            return
+    warnings.append("credential_field_cleanup_unverified")
 
 
 def _username_input_success(
@@ -1524,9 +1548,9 @@ def _username_input_success(
 def _username_input_failure(
     *,
     failure_result: str,
-    focused_before: bool | None,
-    clear_method: str,
-    input_method: str,
+    focused_before: bool | None = None,
+    clear_method: str = "",
+    input_method: str = "",
 ) -> dict[str, Any]:
     return {
         "username_replaced": False,
@@ -1549,10 +1573,7 @@ def _focus_username_target(d: Any, target: Any, warnings: list[str]) -> bool | N
         return True
     if _tap_target_bounds(d, target):
         time.sleep(0.1)
-        focused_after_bounds = _target_focused(target)
-        if focused_after_bounds is not None:
-            return focused_after_bounds
-        return True
+        return _target_focused(target)
     return focused
 
 
@@ -1565,10 +1586,12 @@ def _clear_username_field(target: Any, warnings: list[str]) -> str:
     return "clear_failed"
 
 
-def _set_username_field_value(d: Any, target: Any, expected_username: str, warnings: list[str]) -> str:
+def _set_username_field_value(
+    d: Any, target: Any, expected_username: str, warnings: list[str], *, allow_keyboard: bool,
+) -> str:
     serial = _direct_device_serial(d)
     fast_ime_id = str(getattr(config, "FAST_IME", "") or "").strip()
-    if serial and fast_ime_id and is_fast_ime_available(serial):
+    if allow_keyboard and serial and fast_ime_id and is_fast_ime_available(serial):
         try:
             adb_result = _adb_input_result_dict(
                 run_adb_keyboard_b64_input(
@@ -1601,45 +1624,6 @@ def _set_target_text_checked(target: Any, value: str) -> bool:
         return True
     except Exception:
         return False
-
-
-def _read_username_field_value(
-    d: Any,
-    target: Any,
-    *,
-    prefilled_username: str = "",
-    prefer_hierarchy: bool = False,
-) -> str:
-    direct = _effective_username_field_text(_target_public_text(target))
-    if direct:
-        return direct
-    if prefer_hierarchy:
-        hierarchy_value = _username_value_from_hierarchy(d)
-        if hierarchy_value:
-            return hierarchy_value
-    return str(prefilled_username or "").strip()
-
-
-def _username_value_from_hierarchy(d: Any) -> str:
-    try:
-        hierarchy_xml = _dump_hierarchy_once(d)
-        signals = extract_login_screen_signals_from_hierarchy(hierarchy_xml)
-        return str(signals.get("prefilled_username") or "").strip()
-    except Exception:
-        return ""
-
-
-def _focus_clear_and_set_text(d: Any, target: Any, value: str) -> None:
-    result = _focus_clear_set_and_confirm_username(
-        d,
-        target,
-        value,
-        prefilled_username_mode=False,
-        sleeper=time.sleep,
-        warnings=[],
-    )
-    if result["username_input_result"] not in {"username_input_confirmed", "username_input_assumed"}:
-        raise RuntimeError("set_text_unavailable")
 
 
 def _click_target(target: Any) -> None:
@@ -1697,24 +1681,15 @@ def _resolve_fresh_login_submit_target(
     if targets.get("failure_reason"):
         return _fresh_submit_failure(str(targets["failure_reason"]), fresh_xml_before_tap=True)
 
-    username_target = targets.get("username")
-    if not password_only_mode and username_target is not None:
-        actual_username = _normalize_username(
-            str(signals.get("prefilled_username") or "")
-            or _username_value_from_hierarchy_xml(hierarchy_xml)
-            or _read_username_field_value(
-                d,
-                username_target,
-                prefilled_username=prefilled_username,
-                prefer_hierarchy=False,
-            )
+    actual_username = _observed_login_username(hierarchy_xml, signals, password_only_mode=password_only_mode)
+    if actual_username != _normalize_username(expected_username) or (
+        not password_only_mode and _username_selector_conflicts(targets["username"], actual_username)
+    ):
+        return _fresh_submit_failure(
+            "login_submit_username_not_exact",
+            fresh_xml_before_tap=True,
+            autofill_interference_detected=bool(actual_username),
         )
-        if actual_username != _normalize_username(expected_username):
-            return _fresh_submit_failure(
-                "login_submit_username_not_exact",
-                fresh_xml_before_tap=True,
-                autofill_interference_detected=bool(actual_username),
-            )
 
     if not _password_is_proved_non_empty(targets["password"], hierarchy_xml):
         return _fresh_submit_failure(
@@ -1746,24 +1721,18 @@ def _resolve_fresh_login_submit_target(
             fresh_xml_before_tap=True,
             form_events_settled=True,
         )
-    if not password_only_mode:
-        settled_username = _normalize_username(
-            str(settled_signals.get("prefilled_username") or "")
-            or _username_value_from_hierarchy_xml(settled_hierarchy_xml)
-            or _read_username_field_value(
-                d,
-                settled_targets["username"],
-                prefilled_username=prefilled_username,
-                prefer_hierarchy=False,
-            )
+    settled_username = _observed_login_username(
+        settled_hierarchy_xml, settled_signals, password_only_mode=password_only_mode,
+    )
+    if settled_username != _normalize_username(expected_username) or (
+        not password_only_mode and _username_selector_conflicts(settled_targets["username"], settled_username)
+    ):
+        return _fresh_submit_failure(
+            "login_submit_username_changed_before_tap",
+            fresh_xml_before_tap=True,
+            form_events_settled=True,
+            autofill_interference_detected=True,
         )
-        if settled_username != _normalize_username(expected_username):
-            return _fresh_submit_failure(
-                "login_submit_username_changed_before_tap",
-                fresh_xml_before_tap=True,
-                form_events_settled=True,
-                autofill_interference_detected=True,
-            )
     if not _password_is_proved_non_empty(settled_targets["password"], settled_hierarchy_xml):
         return _fresh_submit_failure(
             "login_submit_password_changed_before_tap",
@@ -1791,6 +1760,26 @@ def _resolve_fresh_login_submit_target(
                 "login_button_disabled",
                 fresh_xml_before_tap=True,
                 form_events_settled=True,
+            )
+        form = _current_login_form(d)
+        if form is None:
+            return _fresh_submit_failure("login_form_settled_observation_failed")
+        observed_username = _observed_login_username(*form, password_only_mode=password_only_mode)
+        if observed_username != _normalize_username(expected_username) or (
+            not password_only_mode and _username_selector_conflicts(targets["username"], observed_username)
+        ):
+            return _fresh_submit_failure(
+                "login_submit_username_changed_before_tap",
+                fresh_xml_before_tap=True,
+                form_events_settled=True,
+                autofill_interference_detected=True,
+            )
+        if not _password_is_proved_non_empty(targets["password"], form[0]):
+            return _fresh_submit_failure(
+                "login_submit_password_changed_before_tap",
+                fresh_xml_before_tap=True,
+                form_events_settled=True,
+                autofill_interference_detected=True,
             )
 
     warnings.append("login_submit_fresh_surface_proved")
@@ -1820,19 +1809,6 @@ def _fresh_submit_failure(
         "fresh_xml_before_tap": fresh_xml_before_tap,
         "form_events_settled": form_events_settled,
     }
-
-
-def _username_value_from_hierarchy_xml(hierarchy_xml: str) -> str:
-    for match in re.finditer(r"<node\b[^>]*>", str(hierarchy_xml or "")):
-        node = match.group(0)
-        if "EditText" not in node and 'editable="true"' not in node:
-            continue
-        text_match = re.search(r'text="([^"]*)"', node)
-        value = text_match.group(1).strip() if text_match else ""
-        if not value or _is_username_placeholder_text(value) or _looks_like_masked_password(value):
-            continue
-        return value
-    return ""
 
 
 def _password_is_proved_non_empty(target: Any, hierarchy_xml: str) -> bool:
@@ -1891,17 +1867,29 @@ def _fresh_submit_conflicting_surface(signals: dict[str, Any], *, hierarchy_xml:
     }
 
 
-def _input_password_robust(d: Any, target: Any, value: str, warnings: list[str]) -> dict[str, Any]:
+def _input_password_robust(
+    d: Any, target: Any, value: str, warnings: list[str], *, expected_username: str, password_only_mode: bool,
+) -> dict[str, Any]:
+    def confirm_after_focus() -> None:
+        # Focus and autofill can replace an already verified username.
+        failure = _fresh_username_failure(d, expected_username, password_only_mode=password_only_mode)
+        if failure:
+            raise RuntimeError(failure)
+
     target = _refresh_password_target_if_needed(d, target, warnings)
     target_kind = _password_target_kind(target)
     focused_before = _focus_password_target(d, target, warnings)
+    if focused_before is False:
+        raise RuntimeError("password_field_not_focusable")
     _clear_target_text(target)
     time.sleep(0.1)
 
     adb_result: dict[str, Any] = {}
     serial = _direct_device_serial(d)
     fast_ime_id = str(getattr(config, "FAST_IME", "") or "").strip()
-    if serial and fast_ime_id and is_fast_ime_available(serial):
+    confirm_after_focus()
+    if (focused_before is True and _target_focused(target) is True
+            and serial and fast_ime_id and is_fast_ime_available(serial)):
         warnings.append("password_human_event_input_attempted")
         adb_result = _attempt_password_adb_keyboard_injection(
             d,
@@ -1917,9 +1905,11 @@ def _input_password_robust(d: Any, target: Any, value: str, warnings: list[str])
         warnings.append("password_human_event_input_failed_safe")
 
     if adb_result:
-        _focus_password_target(d, target, warnings)
+        if _focus_password_target(d, target, warnings) is False:
+            raise RuntimeError("password_field_not_focusable")
         _clear_target_text(target)
         time.sleep(0.1)
+        confirm_after_focus()
     warnings.append("password_input_fallback_set_text_attempted")
     set_text_result = _attempt_password_set_text_injection(
         d,
@@ -2184,10 +2174,7 @@ def _focus_password_target(d: Any, target: Any, warnings: list[str]) -> bool | N
         return True
     if _tap_target_bounds(d, target):
         time.sleep(0.1)
-        focused_after_bounds = _target_focused(target)
-        if focused_after_bounds is not None:
-            return focused_after_bounds
-        return True
+        return _target_focused(target)
     return focused
 
 
@@ -2366,7 +2353,7 @@ def _target_focused(target: Any) -> bool | None:
     if not info:
         return None
     focused = info.get("focused")
-    return bool(focused) if focused is not None else None
+    return str(focused).lower() == "true" if focused is not None else None
 
 
 def _clear_target_text(target: Any) -> None:
@@ -2444,11 +2431,6 @@ def _effective_username_field_text(value: Any) -> str:
     if _is_username_placeholder_text(raw):
         return ""
     return raw
-
-
-def _is_valid_instagram_username(value: Any) -> bool:
-    candidate = _normalize_username(value)
-    return bool(candidate) and bool(re.fullmatch(r"[a-z0-9._]{1,30}", candidate))
 
 
 def _password_field_non_empty_state(target: Any) -> str:

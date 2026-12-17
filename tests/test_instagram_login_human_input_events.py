@@ -29,6 +29,25 @@ class InstagramLoginHumanInputEventsTest(unittest.TestCase):
     def test_human_event_input_is_preferred_for_username_and_password(self) -> None:
         device, username, password, login = configured_device(CONNECTED_XML)
         device.serial = "unit-test-serial"
+        username.info = {"text": "", "focused": True}
+        password.info = {"password": True, "focused": True}
+        observe = device.dump_login_submit_hierarchy
+        observed_exact = False
+
+        def read_form():
+            nonlocal observed_exact
+            hierarchy = observe()
+            observed_exact = f'text="{USERNAME}"' in hierarchy
+            return hierarchy
+
+        def commit_event(_serial, value, **_kwargs):
+            if value == USERNAME:
+                device.ime_username = value
+            elif value == PASSWORD:
+                self.assertTrue(observed_exact)
+            return True, "adb_keyboard_b64", True, True
+
+        device.dump_login_submit_hierarchy = read_form
         with (
             patch.object(executor, "is_fast_ime_available", return_value=True),
             patch.object(executor, "adb_available", return_value=True),
@@ -40,7 +59,7 @@ class InstagramLoginHumanInputEventsTest(unittest.TestCase):
             patch.object(
                 executor,
                 "run_adb_keyboard_b64_input",
-                return_value=(True, "adb_keyboard_b64", True, True),
+                side_effect=commit_event,
             ) as human_input,
         ):
             result = self._execute(device)
@@ -82,7 +101,9 @@ class InstagramLoginHumanInputEventsTest(unittest.TestCase):
     def test_autofill_username_change_blocks_submit_without_blind_retry(self) -> None:
         device, _username, _password, login = configured_device(CONNECTED_XML)
         changed = FILLED_LOGIN_FORM_XML.replace(USERNAME, "another_account")
-        device.dump_login_submit_hierarchy = Mock(side_effect=[FILLED_LOGIN_FORM_XML, changed])
+        device.dump_login_submit_hierarchy = Mock(side_effect=[
+            FILLED_LOGIN_FORM_XML, FILLED_LOGIN_FORM_XML, FILLED_LOGIN_FORM_XML, changed, changed, changed,
+        ])
 
         result = self._execute(device)
 
@@ -94,7 +115,9 @@ class InstagramLoginHumanInputEventsTest(unittest.TestCase):
     def test_autofill_password_clear_blocks_submit_without_false_success(self) -> None:
         device, _username, _password, login = configured_device(CONNECTED_XML)
         cleared = FILLED_LOGIN_FORM_XML.replace("••••••••", "")
-        device.dump_login_submit_hierarchy = Mock(side_effect=[FILLED_LOGIN_FORM_XML, cleared])
+        device.dump_login_submit_hierarchy = Mock(side_effect=[
+            FILLED_LOGIN_FORM_XML, FILLED_LOGIN_FORM_XML, FILLED_LOGIN_FORM_XML, cleared, cleared,
+        ])
 
         result = self._execute(device)
 
@@ -111,7 +134,8 @@ class InstagramLoginHumanInputEventsTest(unittest.TestCase):
         result = self._execute(device)
 
         self.assertFalse(result.executed)
-        self.assertEqual(result.failure_reason, "login_submit_username_not_exact")
+        self.assertEqual(result.failure_reason, "username_input_not_persisted")
+        self.assertFalse(result.password_entered)
         self.assertEqual(login.click_calls, 0)
 
     def test_fix_is_generic_and_contains_no_account_or_clone_condition(self) -> None:

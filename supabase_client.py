@@ -235,7 +235,9 @@ def _request_urlopen(
             timing["attempt_count"] = attempt + 1
             timing["backoff_ms"] = timing.get("backoff_ms", 0.0)
         try:
-            with request.urlopen(req, timeout=timeout_s) as resp:
+            open_request = (request.build_opener(_NoDispatchRedirect()).open
+                            if req.has_header("X-x05-admission") else request.urlopen)
+            with open_request(req, timeout=timeout_s) as resp:
                 raw = resp.read()
                 if op == "GET ig_interaction_events" and req.get_header("Prefer") == "count=exact":
                     # This one bounded read must never turn a partial REST page
@@ -3516,12 +3518,162 @@ def mark_follow_60s_canary_evaluation_hold_v1(
     return dict(out or {}) if isinstance(out, dict) else {"ok": False, "raw": out}
 
 
+# X05 dispatcher capability. The service credential authenticates the API
+# client only. The release controller supplies an independent, one-boot key
+# through an already open pipe. Children never inherit that key.
+_DISPATCH_INPUTS = {
+    "claim_next_account_run_request_v2": (
+        "p_worker_id", "p_lease_seconds", "p_allowed_run_types", "p_observation_worker_sha",
+    ),
+    "mark_account_run_request_starting": ("p_request_id", "p_worker_id"),
+    "link_account_run_request_run": ("p_request_id", "p_worker_id", "p_run_id"),
+    "renew_account_run_request_lease_v1": (
+        "p_request_id", "p_worker_id", "p_run_id", "p_lease_seconds",
+    ),
+    "admit_account_run_attempt_v1": (
+        "p_request_id", "p_worker_id", "p_assignment_id", "p_device_id",
+        "p_app_instance_id", "p_expected_package", "p_scheduled_window_start",
+        "p_scheduled_window_end", "p_lease_seconds", "p_expected_lease_id",
+    ),
+}
+_dispatch_session = None
+
+
+class _NoDispatchRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def bind_dispatch_session(identity, worker_id: str) -> None:
+    import select
+    import stat
+    import threading
+    import uuid
+    global _dispatch_session
+
+    def unique(items):
+        if len(dict(items)) != len(items):
+            raise ValueError
+        return dict(items)
+
+    raw_fd = os.environ.pop("X05_DISPATCH_FD", "")
+    try:
+        if _dispatch_session is not None or not re.fullmatch(r"[1-9][0-9]{0,6}", raw_fd):
+            raise ValueError
+        fd = int(raw_fd)
+        if fd < 3 or not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise ValueError
+        with os.fdopen(fd, "rb", buffering=0) as stream:
+            os.set_inheritable(fd, False)
+            if not select.select([stream], [], [], 3)[0]:
+                raise ValueError
+            # Controller writes one atomic frame and closes its end.
+            packet = stream.read(513)
+            if len(packet) > 512 or not packet.endswith(b"\n"):
+                raise ValueError
+            data = json.loads(packet.decode("ascii"), object_pairs_hook=unique)
+        if (set(data) != {"instance", "generation", "transaction", "worker", "sha", "key"}
+                or identity.runtime_root_ok is not True
+                or identity.consumer_pid != os.getpid()
+                or identity.worker_sha != identity.release_head
+                or data["sha"] != identity.worker_sha
+                or not re.fullmatch(r"[0-9a-f]{40}", data["sha"])
+                or data["worker"] != worker_id
+                or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", worker_id)
+                or str(uuid.UUID(data["instance"])) != data["instance"]
+                or type(data["generation"]) is not int or not 0 < data["generation"] < 2**63
+                or not re.fullmatch(r"[A-Za-z0-9_.:-]{8,160}", data["transaction"])
+                or not re.fullmatch(r"[0-9a-f]{64}", data["key"])):
+            raise ValueError
+        key = bytes.fromhex(data.pop("key"))
+    except Exception:
+        raise RuntimeError("x05_dispatch_handoff_refused") from None
+    _dispatch_session = (os.getpid(), data, key, threading.Lock(), [0])
+
+
+def _dispatch_arguments(fn, params):
+    import uuid
+    names = _DISPATCH_INPUTS[fn]
+    if not isinstance(params, dict) or set(params) != set(names):
+        raise ValueError
+    fields = []
+    for name in names:
+        value = params[name]
+        if name == "p_allowed_run_types":
+            if (not isinstance(value, list) or not 0 < len(value) <= 64
+                    or any(not isinstance(v, str) or not re.fullmatch(r"[a-z0-9_]{1,80}", v)
+                           for v in value) or len(set(value)) != len(value)):
+                raise ValueError
+        elif name == "p_lease_seconds":
+            if type(value) is not int or not 30 <= value <= 3600:
+                raise ValueError
+        elif name.startswith("p_scheduled_window_"):
+            if value is not None:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    raise ValueError
+                value = parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        elif name.endswith("_id") and name != "p_worker_id":
+            value = str(uuid.UUID(value))
+        elif not isinstance(value, str) or not value or len(value) > 256:
+            raise ValueError
+        fields.append(value)
+    return fields
+
+
+def _dispatch_call(fn, params, timeout):
+    import hmac
+    session = _dispatch_session
+    if not session or session[0] != os.getpid():
+        raise RuntimeError("x05_dispatch_authority_missing")
+    _, identity, key, lock, counter = session
+    # Serialize only these five operations, keeping sequence and arrival order
+    # aligned. Unrelated RPCs, heartbeats and terminalization never take this lock.
+    if not lock.acquire(timeout=timeout):
+        raise RuntimeError("x05_dispatch_busy")
+    try:
+        try:
+            fields = _dispatch_arguments(fn, params)
+            if (params["p_worker_id"] != identity["worker"]
+                    or params.get("p_observation_worker_sha", identity["sha"]) != identity["sha"]):
+                raise ValueError
+            counter[0] += 1
+            number, stamp = counter[0], time.time_ns() // 1_000_000
+            frame = ["X05-1", identity["instance"], identity["generation"],
+                     identity["transaction"], identity["sha"], fn, number, stamp, fields]
+            mac = hmac.digest(key, json.dumps(frame, ensure_ascii=False,
+                              separators=(", ", ": "), allow_nan=False).encode(), "sha256").hex()
+            token = f"{number}.{stamp}.{mac}"
+        except Exception:
+            raise RuntimeError("x05_dispatch_binding_refused") from None
+        return _rpc_transport(fn, params, timeout_seconds=timeout, max_retries=0,
+                              dispatch_proof=token)
+    finally:
+        lock.release()
+
+
 def _call_rpc(
     function_name: str,
     params: dict[str, Any] | None,
     *,
     timeout_seconds: float,
     max_retries: int | None,
+) -> Any:
+    fn = str(function_name or "").strip()
+    if fn == "claim_next_account_run_request":
+        raise RuntimeError("x05_legacy_claim_refused")
+    if fn in _DISPATCH_INPUTS:
+        return _dispatch_call(fn, params, timeout_seconds)
+    return _rpc_transport(fn, params, timeout_seconds=timeout_seconds, max_retries=max_retries)
+
+
+def _rpc_transport(
+    function_name: str,
+    params: dict[str, Any] | None,
+    *,
+    timeout_seconds: float,
+    max_retries: int | None,
+    dispatch_proof: str | None = None,
 ) -> Any:
     fn = str(function_name or "").strip()
     if not fn:
@@ -3534,6 +3686,10 @@ def _call_rpc(
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
+    if dispatch_proof is not None:
+        if parse.urlsplit(url).scheme != "https":
+            raise RuntimeError("x05_dispatch_transport_refused")
+        headers["X-X05-Admission"] = dispatch_proof
     body = params if params is not None else {}
     data = json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = request.Request(url=url, method="POST", headers=headers, data=data)
@@ -3557,9 +3713,15 @@ def _call_rpc(
             _log_ct_resume_rpc_structure(stage="rpc_json_decoded", value=decoded)
         status = "success"
         return decoded
-    except SupabaseRestError:
+    except SupabaseRestError as failure:
+        if dispatch_proof is not None:
+            raise SupabaseRestError("x05_dispatch_refused", method="POST",
+                                    path=f"rpc/{fn}", status=failure.status) from None
         raise
     except Exception as e:
+        if dispatch_proof is not None:
+            raise SupabaseRestError("dispatch_ack_uncertain", method="POST",
+                                    path=f"rpc/{fn}") from None
         raise SupabaseRestError(
             _classify_request_error(e),
             method="POST",
@@ -6269,6 +6431,110 @@ def fleet_follow_boundary_local_v1(*, account_id: str, request_id: str,
     return adapter.consume(session_follows=session_follows,
                            business_day=datetime.now(BUSINESS_TIMEZONE).date().isoformat(),
                            composite_reconciled=True)
+
+
+
+def _x05_witness(account_id: str, worker_sha: str) -> dict[str, Any]:
+    """Read the independently published receipt, never a file from Fleet or SQL."""
+    from pathlib import Path
+    from follow60_external_deployment_lock_v2 import STORE, _storage, _trusted
+    from follow60_lock_v3 import verify_detached_signature
+    from phonefarm_runtime_control import DEFAULT_CANONICAL_REGISTRY
+
+    root = Path(__file__).resolve().parent
+    doc = STORE / "seals" / ("x05-" + hashlib.sha256(account_id.encode()).hexdigest() + ".json")
+    sig = doc.with_suffix(".sig")
+    key = root / "docs/governance/FOLLOW60_MAINLINE_LOCK_V3_1_PUBLIC_KEY.pem"
+    if (key.resolve() != key or hashlib.sha256(key.read_bytes()).hexdigest() !=
+            "325cadb1c3969550651936a8d60038bb09a295a7494342bbee79a9aff627097f"):
+        raise ValueError("x05_trust_anchor")
+    _storage(root)
+    for path in (doc, sig):
+        _trusted(path)
+        if path.resolve() != path or path.stat().st_size > 65536:
+            raise ValueError("x05_untrusted_receipt")
+    raw = doc.read_bytes()
+    if not verify_detached_signature(doc, sig, key)[0] or raw != doc.read_bytes():
+        raise ValueError("x05_unsigned_or_changed")
+
+    def unique(pairs):
+        if len(pairs) != len(dict(pairs)):
+            raise ValueError("x05_ambiguous_receipt")
+        return dict(pairs)
+
+    registry = DEFAULT_CANONICAL_REGISTRY.read_bytes()
+    proof = json.loads(raw, object_pairs_hook=unique)
+    if (proof["schema"] != "X05_REOPEN_V1" or proof["worker_sha"] != worker_sha
+            or proof["registry_sha256"] != hashlib.sha256(registry).hexdigest()
+            or json.loads(registry, object_pairs_hook=unique)["components"]["worker"]["production"]["sha"] != worker_sha):
+        raise ValueError("x05_runtime_drift")
+    return proof
+
+
+def x05_follow_boundary(*, identity, account_id: str, request_id: str, run_id: str,
+                        spent: int, session_spent: int, remaining: int,
+                        recipient: str | None = None, admitted=None):
+    """One bounded decision. Unknown responses never retry an effect."""
+    import uuid
+    # A malformed reservation must never be interpreted as a preview.
+    kind = "admit" if admitted is None and recipient is None else "reserve"
+    try:
+        if (not identity or identity.runtime_root_ok is not True
+                or not re.fullmatch(r"[0-9a-f]{40}", identity.worker_sha)
+                or identity.worker_sha != identity.release_head
+                or not account_id or not request_id or not run_id
+                or identity.request_id != request_id or identity.run_id != run_id
+                or type(identity.attempt_id) is not int or identity.attempt_id < 1
+                or any(type(v) is not int or v < 0 for v in (spent, session_spent, remaining))
+                or remaining == 0):
+            raise ValueError("x05_context")
+        day = sast_business_day_window()[0]
+        proof = _x05_witness(account_id, identity.worker_sha)
+        obs = proof["observation"]
+        if (proof.get("schema") != "X05_REOPEN_V1" or proof.get("worker_sha") != identity.worker_sha
+                or obs.get("account_id") != account_id or obs.get("business_day") != day
+                or not obs.get("tenant_id") or not obs.get("epoch") or not obs.get("postmaster")
+                or any(type(v) is not int or v < 0 for v in (
+                    obs["verified"], obs["day_cap"], obs["session_cap"],
+                    proof["previous_day_cap"], proof["previous_session_cap"], proof["previous_remaining"]))
+                or spent < obs["verified"]):
+            raise ValueError("x05_observation")
+        binding = (account_id, request_id, run_id, identity.attempt_id, proof)
+        if kind == "reserve":
+            if admitted != binding or not isinstance(recipient, str):
+                raise ValueError("x05_admission_changed")
+            recipient = canonical_username(recipient)
+            if not re.fullmatch(r"[a-z0-9._]{1,30}", recipient):
+                raise ValueError("x05_recipient")
+        fleet = fleet_follow_boundary_local_v1(
+            account_id=account_id, request_id=request_id, session_follows=session_spent)
+        if obs["fleet"] is not None and (not fleet or fleet["revision"] != obs["fleet"]["revision"]):
+            raise ValueError("x05_missing_fleet")
+        if fleet is not None and (not obs["fleet"] or type(fleet["remaining"]) is not int):
+            raise ValueError("x05_fleet_conflict")
+        room = min(remaining, obs["day_cap"] - spent, proof["previous_day_cap"] - spent,
+                   proof["previous_remaining"] - (spent - obs["verified"]),
+                   min(obs["session_cap"], proof["previous_session_cap"]) - session_spent,
+                   fleet["remaining"] if fleet else remaining)
+        if room <= 0:
+            raise ValueError("x05_exhausted")
+        expected = dict(account_id=account_id, request_id=request_id, run_id=run_id,
+                        kind=kind, nonce=str(uuid.uuid4()), recipient=recipient, attempt_id=identity.attempt_id,
+                        spent=spent, session_spent=session_spent)
+        result = _request_json("POST", "rpc/x05_follow_boundary_v1",
+                               body={"p_input": dict(expected, remaining=room, witness=proof)},
+                               max_retries=0, request_timeout=3.0)
+        if (not isinstance(result, dict) or result.get("ok") is not True
+                or any(type(result.get(k)) is not type(v) or result.get(k) != v
+                       or k not in result for k, v in expected.items())
+                or result.get("epoch") != obs["epoch"] or result.get("business_day") != day
+                or type(result.get("remaining")) is not int or not 0 < result["remaining"] <= room
+                or sast_business_day_window()[0] != day or _x05_witness(account_id, identity.worker_sha) != proof):
+            raise ValueError("x05_unconfirmed")
+        return binding
+    except Exception as exc:
+        log("warning", "x05_follow_closed", boundary=kind, error_type=type(exc).__name__)
+        return None
 
 
 def fleet_execution_rpc_v1(operation: str, payload: dict[str, Any]) -> dict[str, Any]:

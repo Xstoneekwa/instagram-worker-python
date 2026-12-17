@@ -2400,3 +2400,49 @@ class OutreachPreSpawnTimestampTests(unittest.TestCase):
         deadline.assert_not_called()
         self.rpc.assert_not_called()
         self.spawn.assert_called_once()
+
+class DispatcherLinkTests(unittest.TestCase):
+    def test_link_is_exclusive_to_parent_and_bound_to_request(self):
+        import os
+        import socket
+        import account_run_control as control
+        witness = {"id":TEST_REQUEST_ID, "run_id":TEST_RUN_ID, "status":"running",
+                   "claimed_by":"private-worker"}
+        def spawn(env,options):
+            fd, = options["pass_fds"]
+            self.assertEqual(env, {"X05_LINK_FD": str(fd)})
+            return os.dup(fd)
+        binding = dict(request_id=TEST_REQUEST_ID,attempt_id=TEST_REQUEST_ID,consumer_instance_id="private-worker")
+        with patch.object(consumer,"link_account_run_request_run",return_value=witness) as submit:
+            fd = consumer._fleet_spawn_with_request_link(TEST_REQUEST_ID,binding,{},spawn)
+            with patch.dict(os.environ,{"X05_LINK_FD":str(fd)}):
+                answer = control.link_account_run_request_run(TEST_REQUEST_ID,"private-worker",TEST_RUN_ID)
+                self.assertEqual(answer,witness)
+                self.assertNotIn("X05_LINK_FD",os.environ)
+            submit.assert_called_once_with(TEST_REQUEST_ID,"private-worker",TEST_RUN_ID)
+            bad = consumer._fleet_spawn_with_request_link(TEST_REQUEST_ID,binding,{},spawn)
+            with socket.socket(fileno=bad) as endpoint:
+                endpoint.settimeout(2)
+                endpoint.sendall(b"bad")
+                endpoint.shutdown(socket.SHUT_WR)
+                self.assertEqual(endpoint.recv(1),b"")
+            self.assertEqual(submit.call_count,1)
+
+    def test_unconfirmed_link_stops_only_the_isolated_child(self):
+        import os
+        import account_run_control as control
+        binding = dict(request_id=TEST_REQUEST_ID, attempt_id=TEST_REQUEST_ID,
+                       consumer_instance_id="dispatcher")
+        with patch.object(consumer, "link_account_run_request_run", return_value=None) as submit:
+            fd = consumer._fleet_spawn_with_request_link(
+                TEST_REQUEST_ID, binding, {}, lambda env, options: os.dup(options["pass_fds"][0]))
+            with patch.dict(os.environ, {"X05_LINK_FD": str(fd)}):
+                with self.assertRaisesRegex(SystemExit, "x05_request_link_unconfirmed"):
+                    control.link_account_run_request_run(TEST_REQUEST_ID, "dispatcher", TEST_RUN_ID)
+            submit.assert_called_once()
+
+    def test_prelinked_login_does_not_inherit_a_link_channel(self):
+        env={"PATH":"/usr/bin"}
+        binding={"attempt_id":TEST_RUN_ID}
+        self.assertEqual(consumer._fleet_spawn_with_request_link(
+            TEST_REQUEST_ID,binding,env,lambda e,o:(e,o)),(env,{}))

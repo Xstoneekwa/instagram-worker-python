@@ -1009,6 +1009,40 @@ def _extract_editable_field_signals(hierarchy_xml: str) -> dict[str, Any]:
     }
 
 
+def read_login_username_editable_text(hierarchy_xml: str) -> str | None:
+    """Return observed field text, preserving the distinction between empty and unreadable."""
+    candidates = _extract_editable_field_signals(hierarchy_xml)["username_candidates"]
+    if len(candidates) != 1:
+        return None
+    field = candidates[0]
+    if any(field.get(flag, "").lower() == "false" for flag in ("enabled", "visible-to-user", "editable")):
+        return None
+    return field.get("text")
+
+
+def read_login_continuation_username(hierarchy_xml: str, suggested_username: str) -> str:
+    if not re.fullmatch(r"[a-z0-9._]{1,30}", suggested_username):
+        return ""
+    # The broad screen classifier can infer a suggestion from prose. A
+    # password-only request needs a visible username label on the continuation.
+    labels = {value.lower().lstrip("@") for value in _extract_visible_text_values(hierarchy_xml)}
+    if labels & {suggested_username, f"continue as {suggested_username}", f"continue as @{suggested_username}"}:
+        return suggested_username
+    return ""
+
+
+def read_login_password_editable_empty(hierarchy_xml: str) -> bool | None:
+    """Report only emptiness of a unique, proven editable password field."""
+    candidates = [
+        attrs
+        for attrs in _extract_editable_field_signals(hierarchy_xml)["password_candidates"]
+        if "EditText" in attrs.get("class", "") or attrs.get("editable") == "true"
+    ]
+    if len(candidates) != 1 or "text" not in candidates[0]:
+        return None
+    return candidates[0]["text"].lower() in {"", "password", "mot de passe"}
+
+
 def _looks_like_masked_editable_value(value: str) -> bool:
     text = str(value or "").strip()
     return bool(text and re.fullmatch(r"[\u2022\u25cf\u25e6\u2219*]+", text))

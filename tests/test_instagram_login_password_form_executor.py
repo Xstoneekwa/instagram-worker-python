@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from xml.sax.saxutils import quoteattr
 from dataclasses import asdict
 from unittest.mock import Mock
 from unittest.mock import patch
@@ -259,7 +260,7 @@ class PlaceholderStickyPasswordSelector(FakeSelector):
 
     def __init__(self) -> None:
         super().__init__(1)
-        self.info = {"text": "Password", "className": "android.widget.EditText"}
+        self.info = {"text": "Password", "className": "android.widget.EditText", "focused": True}
 
     def clear_text(self) -> None:
         self.clear_calls += 1
@@ -280,7 +281,10 @@ class FakeDevice:
         self.press_calls: list[str] = []
         self.hierarchies: list[str] | None = None
         self.serial: str | None = None
-        self.login_submit_hierarchy = FILLED_LOGIN_FORM_XML
+        self.login_submit_hierarchy = None
+        self.password_only_form = False
+        self.username_only_form = False
+        self.ime_username = None
 
     def add_selector(self, key: str, value: str, selector: FakeSelector) -> FakeSelector:
         self.selectors[(key, value)] = selector
@@ -307,7 +311,43 @@ class FakeDevice:
         return self.hierarchy
 
     def dump_login_submit_hierarchy(self) -> str:
-        return self.login_submit_hierarchy
+        if self.login_submit_hierarchy is not None:
+            return self.login_submit_hierarchy
+        fields = []
+        for (kind, label), target in self.selectors.items():
+            if not target.count() or label.lower() in {"log in", "password", "ok", "continue"}:
+                continue
+            if isinstance(target, MultiSelector):
+                fields.extend((item, "") for item in target.all())
+            elif kind == "className" and target.count() == 1:
+                fields.append((target, ""))
+            elif kind == "className_instance" or label in {
+                "Username, email or mobile number", "Username", "i_m_your_traker", USERNAME,
+            }:
+                fields.append((target, label))
+        username = next(
+            ((target, label) for target, label in fields if not password_executor._password_target_proof(target)),
+            None,
+        )
+        if self.password_only_form:
+            identity = f'<node text="Continue as {USERNAME}" />'
+        elif username:
+            target, label = username
+            values = target.info or {}
+            value = self.ime_username
+            if value is None:
+                value = values.get("text", label)
+                if type(target) is FakeSelector and target.set_text_calls and not target.set_exc:
+                    value = target.set_text_calls[-1]
+            identity = f'<node class="android.widget.EditText" text={quoteattr(value)} editable="true" />'
+        else:
+            identity = ""
+        # Unrelated password-path tests supply their own password-field selectors
+        # and IME observations. The submit fixture carries a masked password.
+        password = "" if self.username_only_form else (
+            '<node class="android.widget.EditText" text="••••••••" password="true" editable="true" />'
+        )
+        return identity + password + '<node text="Log in" clickable="true" />'
 
     def press(self, key: str) -> None:
         self.press_calls.append(str(key))
@@ -365,6 +405,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_username_only_step_advances_without_reading_or_injecting_secret(self) -> None:
         device = FakeDevice()
+        device.username_only_form = True
         username = device.add_selector(
             "text",
             "Username, email or mobile number",
@@ -395,6 +436,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_username_only_step_is_bounded_when_transition_never_arrives(self) -> None:
         device = FakeDevice()
+        device.username_only_form = True
         device.add_selector(
             "text",
             "Username, email or mobile number",
@@ -424,6 +466,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_unproven_single_edittext_is_never_used_for_secret_input(self) -> None:
         device = FakeDevice()
+        device.password_only_form = True
         unproven = device.add_selector(
             "className",
             "android.widget.EditText",
@@ -473,7 +516,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
         self.assertGreaterEqual(result.safe_metadata["username_input_ms"], 0)
         sleeper.assert_any_call(1.0)
 
-    def test_login_form_empty_placeholder_readback_is_ignored_and_password_submits(self) -> None:
+    def test_login_form_empty_placeholder_without_readback_stops_before_password(self) -> None:
         device = FakeDevice(CONNECTED_XML)
         username = device.add_selector(
             "className",
@@ -492,15 +535,13 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
             sleeper=Mock(),
         )
 
-        self.assertTrue(result.executed)
-        self.assertEqual(result.failure_reason, None)
+        self.assertFalse(result.executed)
+        self.assertEqual(result.failure_reason, "username_input_not_persisted")
         self.assertEqual(username.set_text_calls, [USERNAME])
-        self.assertEqual(secret.reveal_calls, 1)
-        self.assertEqual(password_selector.set_text_calls, [PASSWORD])
-        self.assertEqual(login.click_calls, 1)
+        self.assertEqual(secret.reveal_calls, 0)
+        self.assertEqual(password_selector.set_text_calls, [])
+        self.assertEqual(login.click_calls, 0)
         self.assertFalse(result.safe_metadata["username_replaced"])
-        self.assertEqual(result.safe_metadata["username_input_result"], "username_input_assumed")
-        self.assertTrue(result.safe_metadata["username_placeholder_ignored"])
 
     def test_login_form_empty_never_returns_still_prefilled_for_placeholder_only(self) -> None:
         device = FakeDevice(CONNECTED_XML)
@@ -529,6 +570,11 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
             "className",
             "android.widget.EditText",
             PlaceholderStickyUsernameSelector(),
+        )
+        username = device.selectors[("className", "android.widget.EditText")]
+        dump = device.dump_login_submit_hierarchy
+        device.dump_login_submit_hierarchy = lambda: (
+            FILLED_LOGIN_FORM_XML if username.set_text_calls else dump()
         )
         device.add_selector("text", "Password", FakeSelector(1))
         device.add_selector("text", "Log in", FakeSelector(1))
@@ -759,6 +805,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_only_form_enters_password_without_username(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         username = device.add_selector("text", "Username, email or mobile number", FakeSelector(0))
         password_selector = device.add_selector("text", "Password", FakeSelector(1))
         login = device.add_selector("text", "Log in", FakeSelector(1))
@@ -782,6 +829,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_only_prefers_unique_edittext_over_password_label(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         password_label = device.add_selector("text", "Password", FakeSelector(1))
         password_edit_text = device.add_selector("className", "android.widget.EditText", FakeSelector(1))
         password_edit_text.info = {"text": "••••••••", "focused": True}
@@ -802,6 +850,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_only_strong_password_overlay_still_submits(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         device.add_selector("text", "Password", FakeSelector(1))
         login = device.add_selector("text", "Log in", FakeSelector(1))
 
@@ -818,6 +867,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_only_saved_password_overlay_still_submits(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         password_selector = device.add_selector("text", "Password", FakeSelector(1))
         login = device.add_selector("text", "Log in", FakeSelector(1))
 
@@ -835,6 +885,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_only_overlay_blocks_login_once_then_recovers(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         password_selector = device.add_selector("text", "Password", FakeSelector(1))
         login = device.add_selector("text", "Log in", FakeSelector(1))
         login.click_failures_remaining = 1
@@ -855,6 +906,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_only_overlay_blocks_login_twice_no_loop(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         device.add_selector("text", "Password", FakeSelector(1))
         login = device.add_selector("text", "Log in", FakeSelector(1))
         login.click_failures_remaining = 2
@@ -1573,6 +1625,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_text_and_description_for_same_target_are_deduped(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         password_selector = device.add_selector("text", "Password", FakeSelector(1))
         password_selector.info = {
             "resourceName": "password",
@@ -1605,6 +1658,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_unique_primary_selector_ignores_ambiguous_secondary_selector(self) -> None:
         device = FakeDevice(CONNECTED_XML)
+        device.password_only_form = True
         password_selector = device.add_selector("text", "Password", FakeSelector(1))
         device.add_selector("description", "Password", FakeSelector(1))
         login = device.add_selector("text", "Log in", FakeSelector(1))
@@ -1623,7 +1677,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
         self.assertEqual(password_selector.set_text_calls, [PASSWORD])
         self.assertEqual(login.click_calls, 1)
 
-    def test_username_input_exception_returns_input_failed(self) -> None:
+    def test_username_input_exception_returns_explicit_failure(self) -> None:
         device, username, _password_selector, login = configured_device()
         username.set_exc = RuntimeError("username boom")
 
@@ -1634,7 +1688,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
             prevalidated_signals=LOGIN_FORM_SIGNALS,
         )
 
-        self.assertEqual(result.failure_reason, "input_failed")
+        self.assertEqual(result.failure_reason, "username_input_dispatch_failed")
         self.assertFalse(result.executed)
         self.assertEqual(login.click_calls, 0)
 
@@ -1726,6 +1780,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_required_dialog_retries_once_after_ok_refill(self) -> None:
         device, _username, password_selector, login = configured_device(PASSWORD_REQUIRED_XML)
+        device.password_only_form = True
         ok = device.add_selector("text", "OK", FakeSelector(1))
         device.hierarchies = [PASSWORD_REQUIRED_XML, CONNECTED_XML]
 
@@ -1748,6 +1803,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_required_dialog_reappears_after_retry_no_second_retry(self) -> None:
         device, _username, _password_selector, login = configured_device(PASSWORD_REQUIRED_XML)
+        device.password_only_form = True
         ok = device.add_selector("text", "OK", FakeSelector(1))
         device.hierarchies = [PASSWORD_REQUIRED_XML, PASSWORD_REQUIRED_XML]
 
@@ -1809,6 +1865,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_adb_keyboard_input_success_allows_submit_without_set_text(self) -> None:
         device, _username, password_selector, login = configured_device(CONNECTED_XML)
+        device.password_only_form = True
         device.serial = "emulator-5554"
         device.selectors[("text", "Password")] = PlaceholderStickyPasswordSelector()
         password_selector = device.selectors[("text", "Password")]
@@ -1856,7 +1913,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
         device.serial = "emulator-5554"
         username = TrackingTextSelector(text="i_m_your_traker")
         password_selector = FakeSelector(1)
-        password_selector.info = {"text": "Password", "className": "android.widget.EditText"}
+        password_selector.info = {"text": "Password", "className": "android.widget.EditText", "focused": True}
         device.add_selector("className", "android.widget.EditText", MultiSelector([username, password_selector]))
         login = device.add_selector("text", "Log in", FakeSelector(1))
 
@@ -1884,7 +1941,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
         device = FakeDevice(CONNECTED_XML)
         username = TrackingTextSelector(text=USERNAME)
         password_selector = TrackingTextSelector(text="Password")
-        password_selector.info["className"] = "android.widget.EditText"
+        password_selector.info.update(className="android.widget.EditText", password=True)
         device.add_selector("className", "android.widget.EditText", MultiSelector([username, password_selector]))
         login = device.add_selector("text", "Log in", FakeSelector(1))
 
@@ -1905,7 +1962,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
         device = FakeDevice(CONNECTED_XML)
         username = TrackingTextSelector(text=USERNAME)
         password_selector = TrackingTextSelector(text="Password")
-        password_selector.info["className"] = "android.widget.EditText"
+        password_selector.info.update(className="android.widget.EditText", password=True)
         device.add_selector("text", "Username, email or mobile number", username)
         device.add_selector("className", "android.widget.EditText", CountOnlySelector(2))
         device.add_selector("className_instance", "android.widget.EditText:0", username)
@@ -1927,8 +1984,9 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_adb_keyboard_unknown_confirmation_allows_bounded_submit(self) -> None:
         device, _username, password_selector, login = configured_device(CONNECTED_XML)
+        device.password_only_form = True
         device.serial = "emulator-5554"
-        password_selector.info = {"text": "Password", "className": "android.widget.EditText"}
+        password_selector.info = {"text": "Password", "className": "android.widget.EditText", "focused": True}
 
         with patch.object(password_executor, "is_fast_ime_available", return_value=True), patch.object(
             password_executor,
@@ -1951,6 +2009,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_password_field_clearly_empty_after_input_blocks_submit(self) -> None:
         device = FakeDevice('<node class="android.widget.EditText" text="" editable="true" />')
+        device.password_only_form = True
         device.serial = "emulator-5554"
         password_selector = device.add_selector("text", "Password", PlaceholderStickyPasswordSelector())
         login = device.add_selector("text", "Log in", FakeSelector(1))
@@ -1979,8 +2038,9 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_unknown_adb_confirmation_password_required_recovery_still_bounded(self) -> None:
         device, _username, password_selector, _login = configured_device(PASSWORD_REQUIRED_XML)
+        device.password_only_form = True
         device.serial = "emulator-5554"
-        password_selector.info = {"text": "Password", "className": "android.widget.EditText"}
+        password_selector.info = {"text": "Password", "className": "android.widget.EditText", "focused": True}
 
         with patch.object(password_executor, "is_fast_ime_available", return_value=True), patch.object(
             password_executor,
@@ -2000,6 +2060,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_blocked_secret_payload_shape_prevents_login_submit(self) -> None:
         device, _username, password_selector, login = configured_device()
+        device.password_only_form = True
         payload = json.dumps(
             {
                 "password": PASSWORD,
@@ -2025,6 +2086,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_adb_keyboard_unavailable_falls_back_to_set_text(self) -> None:
         device, _username, password_selector, login = configured_device(CONNECTED_XML)
+        device.password_only_form = True
         device.serial = "emulator-5554"
         password_selector.info = {"text": "••••••••"}
 
@@ -2048,6 +2110,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_adb_keyboard_unavailable_is_retryable_when_set_text_not_confirmed(self) -> None:
         device, _username, _password_selector, login = configured_device(CONNECTED_XML)
+        device.password_only_form = True
         device.serial = "unit-test-serial"
         device.selectors[("text", "Password")] = PlaceholderStickyPasswordSelector()
 
@@ -2074,6 +2137,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_adb_keyboard_broadcast_failure_blocks_submit(self) -> None:
         device, _username, _password_selector, login = configured_device(CONNECTED_XML)
+        device.password_only_form = True
         device.serial = "unit-test-serial"
         device.selectors[("text", "Password")] = PlaceholderStickyPasswordSelector()
 
@@ -2199,6 +2263,13 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
     def test_set_text_empty_then_adb_keyboard_b64_confirms_and_submits(self) -> None:
         device, username, password_selector, login = configured_device(CONNECTED_XML)
         device.serial = "emulator-5554"
+        username.info = {"text": "", "focused": True}
+
+        def commit_ime(_serial, value, **_kwargs):
+            if value == USERNAME:
+                device.ime_username = value
+            return True, "adb_keyboard_b64", True, True
+
         device.selectors[("text", "Password")] = PlaceholderStickyPasswordSelector()
         password_selector = device.selectors[("text", "Password")]
         device.hierarchies = [
@@ -2214,7 +2285,7 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
             patch.object(
                 password_executor,
                 "run_adb_keyboard_b64_input",
-                return_value=(True, "adb_keyboard_b64", True, True),
+                side_effect=commit_ime,
             ) as fast_input,
         ):
             result = execute_login_form_credentials(
@@ -2413,7 +2484,9 @@ class InstagramLoginPasswordFormExecutorTest(unittest.TestCase):
 
     def test_challenge_surface_before_submit_fails_closed_without_tap(self) -> None:
         device, _username, _password_selector, login = configured_device()
-        device.login_submit_hierarchy = EMAIL_CODE_CHALLENGE_XML
+        password = device.selectors[("text", "Password")]
+        dump = device.dump_login_submit_hierarchy
+        device.dump_login_submit_hierarchy = lambda: EMAIL_CODE_CHALLENGE_XML if password.set_text_calls else dump()
 
         result = execute_login_form_credentials(
             device,

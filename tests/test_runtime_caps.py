@@ -562,5 +562,53 @@ class ManagedFollowTest(unittest.TestCase):
             with self.assertRaises(ValueError):supabase_client.count_successful_follows_today("a")
 
 
+
+class TransitionLimits(unittest.TestCase):
+    @staticmethod
+    def helpers():
+        # Run actual decision expressions without importing navigation or device bindings.
+        import ast
+        from pathlib import Path
+        import time
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "runner.py").read_bytes())
+        names = {"_resolve_managed_follow_budget", "_x05_check"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        assert len(functions) == len(names)
+        ns = dict(config=types.SimpleNamespace(), resolve_follow_runtime_limits=resolve_follow_runtime_limits,
+                  supabase_client=supabase_client, time=time, _RUNTIME_FOLLOW_COUNT=0)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "runner.py", "exec"), ns)
+        return ns
+
+    def test_existing_lower_bound_and_session_debits(self):
+        ns = self.helpers()
+        run = ns["_resolve_managed_follow_budget"]
+        for cap, spent, consumed, expected in [
+            (10, 1, 0, 9), (50, 0, 3, 47), (25, 0, 0, 25), (13, 0, 0, 13), (8, 2, 3, 5),
+            (10, 10, 0, 0), (0, 0, 0, 0),
+        ]:
+            values = dict(follows_done_today=spent, follow_session_ceiling=cap,
+                          db_follow_per_session_limit=120, db_max_follow_per_run=120,
+                          max_actions_per_day_from_db=120, follow_day_remaining_today=max(0, cap-spent),
+                          package_follow_day_cap=120, package_follow_session_cap=120,
+                          warmup_follow_day_cap=cap)
+            self.assertEqual(run(True, "a", values, consumed)["effective_follow_max"], expected)
+        self.assertEqual(run(True, "a", {}, 0)["effective_follow_max"], 0)
+
+    def test_reentry_and_count_after_entry_are_not_double_charged(self):
+        ns = self.helpers()
+        ns["_RUNTIME_FOLLOW_COUNT"] = 5
+        check = ns["_x05_check"]
+        identity = types.SimpleNamespace(request_id="q", run_id="r")
+        inputs = {"follows_done_today":7,"follow_day_end_epoch":4102444800}
+        with patch.object(supabase_client,"x05_follow_boundary",return_value="ok") as boundary:
+            self.assertEqual(check(identity,"a",inputs,3,8),"ok")
+            args = boundary.call_args.kwargs
+            self.assertEqual((args["spent"],args["session_spent"],args["remaining"]),(9,5,3))
+            for params in [(None,inputs,3,8),(identity,{},3,8),(identity,inputs,6,8),(identity,inputs,3,5),
+                           (identity,dict(inputs,follow_day_end_epoch=0),3,8)]:
+                self.assertIsNone(check(params[0],"a",*params[1:]))
+            self.assertEqual(boundary.call_count,1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -325,7 +325,8 @@ class FakeDevice:
         self.bounds_clicks: list[tuple[int, int]] = []
         self.press_calls: list[str] = []
         self.app_start = Mock()
-        self.login_submit_hierarchy = LOGIN_FORM_XML
+        self.password_only_form_username = ""
+        self.prefilled_form_username = ""
 
     def add_selector(self, key: str, value: str, selector: FakeSelector) -> FakeSelector:
         self.selectors[(key, value)] = selector
@@ -352,11 +353,11 @@ class FakeDevice:
             info = getattr(username_selector, "info", None)
             if callable(info):
                 username = str((info() or {}).get("text") or "")
-            if not username and username_selector.set_text_calls:
+            if not username and username_selector.set_text_calls and not username_selector.set_exc:
                 username = str(username_selector.set_text_calls[-1])
         if not username:
             for selector in self.selectors.values():
-                if selector.set_text_calls and selector.set_text_calls[-1] != PASSWORD:
+                if not selector.set_exc and selector.set_text_calls and selector.set_text_calls[-1] != PASSWORD:
                     username = str(selector.set_text_calls[-1])
                     break
         password_filled = bool(password_selector is not None and password_selector.set_text_calls)
@@ -366,8 +367,13 @@ class FakeDevice:
                 for selector in self.selectors.values()
             )
         password_mask = "••••••••" if password_filled else "Password"
+        username = username or self.prefilled_form_username
+        if self.password_only_form_username:
+            identity = f'<node text="{self.password_only_form_username}" />'
+        else:
+            identity = f'<node class="android.widget.EditText" text="{username}" editable="true" />'
         return (
-            f'<node class="android.widget.EditText" text="{username}" editable="true" />'
+            identity +
             f'<node class="android.widget.EditText" text="{password_mask}" password="true" editable="true" />'
             '<node text="Log in" clickable="true" enabled="true" />'
         )
@@ -815,6 +821,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
 
     def test_app_start_unknown_then_continue_password_only_is_accepted(self) -> None:
         device, selectors = configured_device(CONNECTED_XML)
+        device.password_only_form_username = USERNAME
         device.hierarchies = [UNKNOWN_XML, PASSWORD_ONLY_OVERLAY_XML, CONNECTED_XML]
 
         result = run_login_provisioning_flow(
@@ -1492,6 +1499,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
             '<node content-desc="Meta logo" />'
         )
         device, selectors = configured_device(CONNECTED_XML)
+        device.password_only_form_username = USERNAME
         device.hierarchies = [account_picker, account_picker, PASSWORD_ONLY_OVERLAY_XML, PASSWORD_ONLY_OVERLAY_XML, CONNECTED_XML]
         secret = TrackingSecretValue(PASSWORD)
 
@@ -1516,6 +1524,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
         continue_xml = CONTINUE_AS_XML.replace("Continue", "Continue").replace("Create new account", "Create new account")
         continue_xml = f'<node text="{USERNAME}" />' + continue_xml
         device, selectors = configured_device(CONNECTED_XML)
+        device.password_only_form_username = USERNAME
         device.hierarchies = [continue_xml, PASSWORD_ONLY_OVERLAY_XML, PASSWORD_ONLY_OVERLAY_XML, PASSWORD_ONLY_OVERLAY_XML, CONNECTED_XML]
         secret = TrackingSecretValue(PASSWORD)
 
@@ -2180,6 +2189,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
 
     def test_direct_continue_password_only_connected_without_username_input(self) -> None:
         device, selectors = configured_device(CONNECTED_XML)
+        device.password_only_form_username = USERNAME
         secret = TrackingSecretValue(PASSWORD)
 
         result = self.run_flow(
@@ -2410,7 +2420,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
             PREFILLED_LOGIN_FORM_XML,
             CONNECTED_XML,
         ]
-        device.login_submit_hierarchy = PREFILLED_LOGIN_FORM_XML.replace("random_old_profile", USERNAME)
+        device.prefilled_form_username = "random_old_profile"
         lookup = Mock(
             return_value={
                 "lifecycle_status": "canceled",
@@ -2441,7 +2451,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
         self.assertEqual(result.safe_metadata["previous_account_lifecycle"]["lifecycle_status"], "canceled")
         self.assertTrue(result.safe_metadata["previous_account_lifecycle"]["clone_reuse_allowed"])
         self.assertTrue(result.safe_metadata["password_result"]["username_replaced"])
-        self.assertEqual(result.safe_metadata["password_result"]["username_input_result"], "username_input_assumed")
+        self.assertEqual(result.safe_metadata["password_result"]["username_input_result"], "username_input_confirmed")
 
     def test_direct_prefilled_expected_username_submits_without_username_replace(self) -> None:
         device, selectors = configured_device(CONNECTED_XML)
@@ -2479,7 +2489,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
         selectors["username"]._count = 0
         prefilled_username = device.add_selector("text", "random_old_profile", FakeSelector(1))
         device.hierarchies = [PREFILLED_LOGIN_FORM_XML, CONNECTED_XML]
-        device.login_submit_hierarchy = PREFILLED_LOGIN_FORM_XML.replace("random_old_profile", USERNAME)
+        device.prefilled_form_username = "random_old_profile"
         lookup = self._canceled_lifecycle()
 
         result = self.run_flow(
@@ -2620,7 +2630,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
             PREFILLED_LOGIN_FORM_XML,
             CONNECTED_XML,
         ]
-        device.login_submit_hierarchy = PREFILLED_LOGIN_FORM_XML.replace("random_old_profile", USERNAME)
+        device.prefilled_form_username = "random_old_profile"
 
         result = self.run_flow(
             device,
@@ -2908,7 +2918,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
         )
 
         self.assertEqual(result.retry_count, 1)
-        self.assertEqual(result.failure_reason, "input_failed")
+        self.assertEqual(result.failure_reason, "username_input_dispatch_failed")
 
     def test_submit_failed_retry_max_one(self) -> None:
         device, selectors = configured_device(LOGIN_FORM_XML)
@@ -3457,6 +3467,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
 
     def test_account_picker_tap_expected_then_password_only_submits_credentials(self) -> None:
         device, selectors = configured_device()
+        device.password_only_form_username = "random_expected"
         getter = Mock(return_value=credentials())
         device.hierarchies = [ACCOUNT_PICKER_XML, PASSWORD_ONLY_XML, PASSWORD_ONLY_XML, CONNECTED_XML]
 
@@ -3502,7 +3513,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
         prefilled_username = device.add_selector("text", "random_old_profile", FakeSelector(1))
         getter = Mock(return_value=credentials())
         device.hierarchies = [ACCOUNT_PICKER_XML, PREFILLED_LOGIN_FORM_XML, PREFILLED_LOGIN_FORM_XML, CONNECTED_XML]
-        device.login_submit_hierarchy = PREFILLED_LOGIN_FORM_XML.replace("random_old_profile", "random_expected")
+        device.prefilled_form_username = "random_old_profile"
 
         result = self.run_flow(
             device,
@@ -5201,6 +5212,7 @@ class LoginProvisionerOrchestratorTest(unittest.TestCase):
 
     def _run_continue_password_only(self, post_submit_xml: str):
         device, _selectors = configured_device()
+        device.password_only_form_username = "random_expected"
         expected_username = "random_expected"
         device.hierarchies = [CONTINUE_AS_XML, PASSWORD_ONLY_XML, PASSWORD_ONLY_XML, post_submit_xml]
         return self.run_flow(

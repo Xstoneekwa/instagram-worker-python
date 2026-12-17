@@ -77,24 +77,17 @@ def claim_next_account_run_request(
     }
     if allowed_run_types:
         params["p_allowed_run_types"] = allowed_run_types
-    if observation_worker_sha is not None:
-        if not re.fullmatch(r"[0-9a-f]{40}", observation_worker_sha):
-            raise ValueError("manual_profile_claim_worker_sha_invalid")
-        try:
-            result = supabase_client.call_rpc_once(
-                "claim_next_account_run_request_v2",
-                {**params, "p_allowed_run_types": allowed_run_types or None,
-                 "p_observation_worker_sha": observation_worker_sha},
-                timeout_seconds=30,
-            )
-        except supabase_client.SupabaseRestError as exc:
-            # A missing RPC cannot have claimed a row. A timeout or an
-            # uncertain response must not be followed by another claim.
-            if exc.status != 404 or not re.search(r'"code"\s*:\s*"PGRST202"', exc.detail):
-                raise
-            result = supabase_client.call_rpc("claim_next_account_run_request", params)
-    else:
-        result = supabase_client.call_rpc("claim_next_account_run_request", params)
+    if not observation_worker_sha:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{40}", observation_worker_sha):
+        raise ValueError("manual_profile_claim_worker_sha_invalid")
+    # An absent endpoint is also a closed gate. Never downgrade to a legacy claim.
+    result = supabase_client.call_rpc_once(
+        "claim_next_account_run_request_v2",
+        {**params, "p_allowed_run_types": allowed_run_types or None,
+         "p_observation_worker_sha": observation_worker_sha},
+        timeout_seconds=30,
+    )
     row = _row_or_none(result)
     if not row:
         return None
@@ -120,6 +113,26 @@ def link_account_run_request_run(request_id: str, worker_id: str, run_id: str) -
     normalized_run_id = normalize_request_uuid(run_id)
     if not normalized_request_id or not normalized_run_id:
         return None
+    # A child may request its own link but never receives the dispatch key.
+    import os
+    import socket
+    descriptor = os.environ.pop("X05_LINK_FD", None)
+    if descriptor is not None:
+        # The runner treats recoverable link errors as advisory. An unproved
+        # managed link must instead end this isolated child before device work.
+        try:
+            if not descriptor.isdecimal() or int(descriptor) < 3:
+                raise ValueError
+            with socket.socket(fileno=int(descriptor)) as endpoint:
+                endpoint.settimeout(35)
+                endpoint.sendall(normalized_run_id.encode("ascii"))
+                endpoint.shutdown(socket.SHUT_WR)
+                if endpoint.recv(1) != b"1":
+                    raise ValueError
+        except Exception:
+            raise SystemExit("x05_request_link_unconfirmed") from None
+        return {"id": normalized_request_id, "run_id": normalized_run_id,
+                "status": "running", "claimed_by": worker_id}
     return _row_or_none(
         supabase_client.call_rpc(
             "link_account_run_request_run",

@@ -24,7 +24,22 @@ CLIENT_SAFE_MESSAGE = (
 )
 
 
+USERNAME_PROOF_FAILURE_PHASES = {
+    "username_readback_unavailable": "login_form",
+    "username_readback_conflict": "login_form",
+    "username_input_not_persisted": "login_form",
+    "username_continuation_not_exact": "login_form",
+    "username_still_prefilled_after_input": "login_form",
+    "username_field_not_focusable": "login_form",
+    "login_submit_username_not_exact": "submit_credentials",
+    "login_submit_username_changed_before_tap": "submit_credentials",
+}
+
+
 AUTO_LOGIN_REASON_PHASES = {
+    **USERNAME_PROOF_FAILURE_PHASES,
+    "password_field_not_focusable": "login_form",
+    "login_submit_outcome_uncertain": "submit_credentials",
     "instagram_wrong_password": "submit_credentials",
     "auto_login_not_ready": "request",
     "active_request_exists": "request",
@@ -65,6 +80,7 @@ AUTO_LOGIN_REASON_PHASES = {
     "username_field_not_found": "login_form",
     "username_prefilled_not_editable": "login_form",
     "username_input_failed": "login_form",
+    "username_input_dispatch_failed": "login_form",
     "login_button_not_found": "login_form",
     "login_submit_failed": "submit_credentials",
     "submit_failed": "submit_credentials",
@@ -98,6 +114,7 @@ SENSITIVE_REASON_OVERRIDES = {
     # constraint forbidding credential-material vocabulary.
     "instagram_wrong_password": "instagram_credentials_rejected",
     "password_field_not_found": "credential_input_field_unavailable",
+    "password_field_not_focusable": "credential_input_focus_unconfirmed",
     "password_input_missing_or_not_accepted": "credential_input_not_confirmed",
     "password_input_not_confirmed": "credential_input_not_confirmed",
     "password_input_failed": "credential_input_failed",
@@ -129,6 +146,7 @@ SENSITIVE_REASON_OVERRIDES = {
 PERSISTED_PHASES = {
     **AUTO_LOGIN_REASON_PHASES,
     "credential_input_field_unavailable": "login_form",
+    "credential_input_focus_unconfirmed": "login_form",
     "instagram_credentials_rejected": "submit_credentials",
     "credential_input_not_confirmed": "submit_credentials",
     "credential_input_failed": "submit_credentials",
@@ -237,6 +255,18 @@ def normalize_auto_login_failure(
         )
         recommended_action = "Review the Instagram login form detector before retrying."
         retryable = bool(correction_deployed)
+    elif mapped == "login_submit_outcome_uncertain":
+        operator_message = "The submit gesture may have reached Instagram."
+        recommended_action = "Review the current session before any further action. Do not replay."
+        retryable = False
+    elif mapped == "credential_input_focus_unconfirmed":
+        operator_message = "The credential field did not receive focus."
+        recommended_action = "Review the login form before authorizing another connection."
+        retryable = False
+    elif mapped in USERNAME_PROOF_FAILURE_PHASES:
+        operator_message = f"Auto Login could not prove the expected Instagram username ({mapped})."
+        recommended_action = "Review the login form and the failed attempt before authorizing another connection."
+        retryable = False
     elif mapped == FALLBACK_ERROR_CODE:
         operator_message = (
             "The Instagram login could not be completed automatically and "

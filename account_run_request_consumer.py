@@ -264,6 +264,46 @@ def _fleet_supervise_existing(request_id, account_id, worker_id, latest, proc):
     return latest
 
 
+
+def _fleet_spawn_with_request_link(request_id, launch_binding, environment, spawn):
+    """Only the parent may submit the one link requested by its own child."""
+    import threading
+
+    if not launch_binding or launch_binding.get("attempt_id") != request_id:
+        return spawn(environment, {})
+    worker = launch_binding["consumer_instance_id"]
+    parent, endpoint = socket.socketpair()
+    try:
+        descriptor = endpoint.fileno()
+        child = spawn({**environment, "X05_LINK_FD": str(descriptor)},
+                      {"pass_fds": (descriptor,)})
+    except BaseException:
+        parent.close()
+        raise
+    finally:
+        endpoint.close()
+
+    def link_once():
+        with parent:
+            try:
+                parent.settimeout(120)
+                raw = parent.recv(37, socket.MSG_WAITALL)
+                if len(raw) != 36:
+                    return
+                run_id = normalize_request_uuid(raw.decode("ascii"))
+                if not run_id:
+                    return
+                linked = link_account_run_request_run(request_id, worker, run_id)
+                if (linked and linked.get("id") == request_id and linked.get("run_id") == run_id
+                        and linked.get("claimed_by") == worker and linked.get("status") == "running"):
+                    parent.sendall(b"1")
+            except Exception:
+                log("warning", "x05_request_link_refused", request_id=request_id)
+
+    threading.Thread(target=link_once, name="request-link", daemon=True).start()
+    return child
+
+
 def _fleet_spawn_or_legacy(request_id, command, workdir, environment, *,
                            launch_binding=None, popen_options=None):
     from fleet_runtime_barrier import FleetBlocked, fleet_spawn_isolated_v1
@@ -271,17 +311,23 @@ def _fleet_spawn_or_legacy(request_id, command, workdir, environment, *,
     if set(options) - {'stdout', 'stderr', 'text'}:
         raise FleetBlocked('unsupported_runner_popen_options')
     session = _FLEET_EXECUTIONS.get(request_id)
+
+    def launch(env):
+        return _fleet_spawn_with_request_link(
+            request_id, launch_binding, env,
+            lambda child_env, fds: subprocess.Popen(
+                command, cwd=str(workdir), env=child_env, start_new_session=True,
+                **options, **fds),
+        )
+
     if session is None:
         if not isinstance(launch_binding, dict) or launch_binding.get('request_id') != request_id:
             raise FleetBlocked('missing_isolated_launch_binding')
         return fleet_spawn_isolated_v1(
-            lambda: subprocess.Popen(command, cwd=str(workdir), env=environment,
-                                     start_new_session=True, **options),
+            lambda: launch(environment),
             binding=launch_binding, root=runtime_artifact_path('runner-isolation-v1'))
     try:
-        child = session.spawn(lambda: subprocess.Popen(
-            command, cwd=str(workdir), env={**environment, **session.environment()},
-            start_new_session=True, **options))
+        child = session.spawn(lambda: launch({**environment, **session.environment()}))
     except FleetBlocked:
         session.reconcile(unstarted=True)
         return None
@@ -1288,6 +1334,12 @@ def _build_login_provisioner_command(
     device_id = str(meta.get("device_id") or "").strip()
     if device_id:
         cmd.extend(["--device-id", device_id])
+    if normalized_run_type == "login_provisioning" and not observation and (
+        meta.get("source_surface") == "instagram_client_connect"
+        or (not meta.get("source_surface") and meta.get("source") == "client_connect_enqueue"
+            and not meta.get("assistance_action_id"))
+    ):
+        cmd.append("--single-attempt")
     if normalized_run_type == "login_email_code_resume":
         cmd.append("--resume-email-code-from-action")
         action_id = str(meta.get("action_id") or meta.get("verification_action_id") or "").strip()
@@ -1464,7 +1516,12 @@ def _admit_account_session_v1(
         result = supabase_client.call_rpc_once(
             "admit_account_run_attempt_v1", payload, timeout_seconds=5.0
         )
-    except Exception:
+    except Exception as failure:
+        # A refusal is definitive. A lost acknowledgement may be reconciled
+        # against the exact canonical PRE_DEVICE record, never retransmitted.
+        if (getattr(failure, "status", None) is not None
+                or str(failure).startswith("x05_dispatch_")):
+            raise AtomicAdmissionRejected("dispatch_admission_refused") from None
         # Admission is idempotent.  Reconcile a response lost after commit
         # before surfacing the outage to the dispatcher breaker.
         try:
@@ -1559,7 +1616,8 @@ def _create_and_link_login_run(account_id: str, request_id: str, worker_id: str)
         if not run_id:
             return None
         linked = link_account_run_request_run(request_id, worker_id, run_id)
-        if not linked:
+        if (not linked or linked.get("id") != request_id or linked.get("run_id") != run_id
+                or linked.get("status") != "running" or linked.get("claimed_by") != worker_id):
             return None
         _audit(
             account_id=account_id,
@@ -1672,6 +1730,11 @@ def _safe_login_provisioner_summary_for_audit(run_id: str | None) -> dict[str, A
         "final_terminal_screen",
         "post_submit_screens",
         "submit_executed",
+        "single_attempt",
+        "submit_attempt_count",
+        "retry_count",
+        "username_input_confirmed",
+        "expected_identity_verified",
         "would_submit_password",
         "login_form_empty_detected",
         "login_form_after_join_landing_detected",
@@ -4254,6 +4317,8 @@ def _handle_claimed_request(cfg: DispatcherConfig, request: dict[str, Any]) -> N
         **protection_metadata,
     }
     login_binding: dict[str, Any] | None = None
+    if run_type == "login_provisioning" and request.get("source_surface"):
+        request_metadata["source_surface"] = request["source_surface"]
     if "manual_profile_observation" in request_metadata or request.get("source_surface") == "botapp_manual_profile_observation":
         identity = _CERTIFIED_RUNTIME_IDENTITY
         if (request_metadata.get("manual_profile_observation") != "v1"
@@ -4624,6 +4689,11 @@ def _handle_claimed_request(cfg: DispatcherConfig, request: dict[str, Any]) -> N
     linked_login_run_id = None
     if _is_login_run_type(run_type):
         linked_login_run_id = _create_and_link_login_run(account_id, request_id, cfg.worker_id)
+        if not linked_login_run_id:
+            # No device work on an unacknowledged link. Leave the uncertain
+            # request/run for the existing lease recovery, without a retry.
+            log("warning", "login_link_unconfirmed", request_id=request_id)
+            return
 
     cmd = _build_runner_command(
         account_id,
@@ -5590,6 +5660,13 @@ def main(argv: list[str] | None = None) -> int:
             result = evaluate_launch_mode_startup_preflight_with_retries(cfg)
             print(result)
         return 0 if result.get("ok") else 3
+    cfg = load_dispatcher_config()
+    if cfg.enabled and cfg.launch_enabled and not cfg.health_only:
+        try:
+            supabase_client.bind_dispatch_session(_CERTIFIED_RUNTIME_IDENTITY, cfg.worker_id)
+        except RuntimeError:
+            log("error", "dispatcher_admission_refused", device_actions_started=False)
+            return 5
     if args and args[0] in {"--once", "once"}:
         result = run_once()
         print(result)
