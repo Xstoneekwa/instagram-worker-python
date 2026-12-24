@@ -6271,6 +6271,110 @@ def fleet_follow_boundary_local_v1(*, account_id: str, request_id: str,
                            composite_reconciled=True)
 
 
+
+def _x05_witness(account_id: str, worker_sha: str) -> dict[str, Any]:
+    """Read the independently published receipt, never a file from Fleet or SQL."""
+    from pathlib import Path
+    from follow60_external_deployment_lock_v2 import STORE, _storage, _trusted
+    from follow60_lock_v3 import verify_detached_signature
+    from phonefarm_runtime_control import DEFAULT_CANONICAL_REGISTRY
+
+    root = Path(__file__).resolve().parent
+    doc = STORE / "seals" / ("x05-" + hashlib.sha256(account_id.encode()).hexdigest() + ".json")
+    sig = doc.with_suffix(".sig")
+    key = root / "docs/governance/FOLLOW60_MAINLINE_LOCK_V3_1_PUBLIC_KEY.pem"
+    if (key.resolve() != key or hashlib.sha256(key.read_bytes()).hexdigest() !=
+            "325cadb1c3969550651936a8d60038bb09a295a7494342bbee79a9aff627097f"):
+        raise ValueError("x05_trust_anchor")
+    _storage(root)
+    for path in (doc, sig):
+        _trusted(path)
+        if path.resolve() != path or path.stat().st_size > 65536:
+            raise ValueError("x05_untrusted_receipt")
+    raw = doc.read_bytes()
+    if not verify_detached_signature(doc, sig, key)[0] or raw != doc.read_bytes():
+        raise ValueError("x05_unsigned_or_changed")
+
+    def unique(pairs):
+        if len(pairs) != len(dict(pairs)):
+            raise ValueError("x05_ambiguous_receipt")
+        return dict(pairs)
+
+    registry = DEFAULT_CANONICAL_REGISTRY.read_bytes()
+    proof = json.loads(raw, object_pairs_hook=unique)
+    if (proof["schema"] != "X05_REOPEN_V1" or proof["worker_sha"] != worker_sha
+            or proof["registry_sha256"] != hashlib.sha256(registry).hexdigest()
+            or json.loads(registry, object_pairs_hook=unique)["components"]["worker"]["production"]["sha"] != worker_sha):
+        raise ValueError("x05_runtime_drift")
+    return proof
+
+
+def x05_follow_boundary(*, identity, account_id: str, request_id: str, run_id: str,
+                        spent: int, session_spent: int, remaining: int,
+                        recipient: str | None = None, admitted=None):
+    """One bounded decision. Unknown responses never retry an effect."""
+    import uuid
+    # A malformed reservation must never be interpreted as a preview.
+    kind = "admit" if admitted is None and recipient is None else "reserve"
+    try:
+        if (not identity or identity.runtime_root_ok is not True
+                or not re.fullmatch(r"[0-9a-f]{40}", identity.worker_sha)
+                or identity.worker_sha != identity.release_head
+                or not account_id or not request_id or not run_id
+                or identity.request_id != request_id or identity.run_id != run_id
+                or type(identity.attempt_id) is not int or identity.attempt_id < 1
+                or any(type(v) is not int or v < 0 for v in (spent, session_spent, remaining))
+                or remaining == 0):
+            raise ValueError("x05_context")
+        day = sast_business_day_window()[0]
+        proof = _x05_witness(account_id, identity.worker_sha)
+        obs = proof["observation"]
+        if (proof.get("schema") != "X05_REOPEN_V1" or proof.get("worker_sha") != identity.worker_sha
+                or obs.get("account_id") != account_id or obs.get("business_day") != day
+                or not obs.get("tenant_id") or not obs.get("epoch") or not obs.get("postmaster")
+                or any(type(v) is not int or v < 0 for v in (
+                    obs["verified"], obs["day_cap"], obs["session_cap"],
+                    proof["previous_day_cap"], proof["previous_session_cap"], proof["previous_remaining"]))
+                or spent < obs["verified"]):
+            raise ValueError("x05_observation")
+        binding = (account_id, request_id, run_id, identity.attempt_id, proof)
+        if kind == "reserve":
+            if admitted != binding or not isinstance(recipient, str):
+                raise ValueError("x05_admission_changed")
+            recipient = canonical_username(recipient)
+            if not re.fullmatch(r"[a-z0-9._]{1,30}", recipient):
+                raise ValueError("x05_recipient")
+        fleet = fleet_follow_boundary_local_v1(
+            account_id=account_id, request_id=request_id, session_follows=session_spent)
+        if obs["fleet"] is not None and (not fleet or fleet["revision"] != obs["fleet"]["revision"]):
+            raise ValueError("x05_missing_fleet")
+        if fleet is not None and (not obs["fleet"] or type(fleet["remaining"]) is not int):
+            raise ValueError("x05_fleet_conflict")
+        room = min(remaining, obs["day_cap"] - spent, proof["previous_day_cap"] - spent,
+                   proof["previous_remaining"] - (spent - obs["verified"]),
+                   min(obs["session_cap"], proof["previous_session_cap"]) - session_spent,
+                   fleet["remaining"] if fleet else remaining)
+        if room <= 0:
+            raise ValueError("x05_exhausted")
+        expected = dict(account_id=account_id, request_id=request_id, run_id=run_id,
+                        kind=kind, nonce=str(uuid.uuid4()), recipient=recipient, attempt_id=identity.attempt_id,
+                        spent=spent, session_spent=session_spent)
+        result = _request_json("POST", "rpc/x05_follow_boundary_v1",
+                               body={"p_input": dict(expected, remaining=room, witness=proof)},
+                               max_retries=0, request_timeout=3.0)
+        if (not isinstance(result, dict) or result.get("ok") is not True
+                or any(type(result.get(k)) is not type(v) or result.get(k) != v
+                       or k not in result for k, v in expected.items())
+                or result.get("epoch") != obs["epoch"] or result.get("business_day") != day
+                or type(result.get("remaining")) is not int or not 0 < result["remaining"] <= room
+                or sast_business_day_window()[0] != day or _x05_witness(account_id, identity.worker_sha) != proof):
+            raise ValueError("x05_unconfirmed")
+        return binding
+    except Exception as exc:
+        log("warning", "x05_follow_closed", boundary=kind, error_type=type(exc).__name__)
+        return None
+
+
 def fleet_execution_rpc_v1(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Policy-specific ACK/cancel/reconcile traffic, never candidate reads.
 
