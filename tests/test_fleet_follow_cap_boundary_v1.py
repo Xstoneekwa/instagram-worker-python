@@ -209,4 +209,96 @@ class X05BoundaryTests(unittest.TestCase):
             self.assertTrue(any(k.arg=="prepare_before_follow_tap" for k in call.keywords))
 
 
+
+class X05MandateTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        import supabase_client as api
+
+        self.api = api
+        self.now = datetime(2026, 12, 26, 10, tzinfo=timezone.utc)
+        self.account = "00000000-0000-0000-0000-000000000010"
+        self.tenant = "00000000-0000-0000-0000-000000000020"
+        self.day = "2026-12-26"
+        self.mandate = {
+            "schema":"X05_REOPEN_BATCH_V1", "operation":"REOPEN_HISTORIC_FOLLOW", "nonce":"1"*32,
+            "issued_at":"2026-12-26T00:00:00+00:00", "expires_at":"2026-12-27T00:00:00+00:00",
+            "worker_sha":"a"*40, "registry_sha256":"b"*64, "project":"project",
+            "catalogue_sha256":"c"*64, "eligible_sha256":"d"*64, "plan_sha256":"e"*64,
+        }
+        self.historic = dict(tenant_id=self.tenant, entitlement_sha256="e"*64,
+            history_sha256="f"*64, valid_until="2026-12-26T20:00:00+00:00",
+            previous_day_cap=25, previous_session_cap=8, previous_remaining=23, verified=2)
+        self.index = {self.account:{self.day:self.historic}}
+        self.obs = dict(account_id=self.account, tenant_id=self.tenant, epoch="g", postmaster="pg",
+                        business_day=self.day, day_cap=40, session_cap=15, verified=5, fleet=None)
+
+    def test_mandate_only_covers_matching_worker_and_registry(self):
+        verify = self.api._x05_mandate_authority
+        verify(self.mandate,worker="a"*40,registry="b"*64,now=self.now)
+        for changed in (dict(registry="c"*64),dict(worker="c"*40)):
+            args = dict(worker="a"*40,registry="b"*64,now=self.now) | changed
+            with self.assertRaises(ValueError):
+                verify(self.mandate,**args)
+
+    def test_historical_credit_debits_survive_resume(self):
+        witness = self.api._x05_bound_witness(self.mandate,self.index,self.account,self.obs,self.now)
+        self.assertEqual(witness["schema"],"X05_REOPEN_V1")
+        self.assertEqual([witness[k] for k in ("previous_day_cap","previous_session_cap","previous_remaining")],
+                         [25,8,20])
+        reduced = self.api._x05_bound_witness(self.mandate,self.index,self.account,
+                                               self.obs | {"day_cap":12},self.now)
+        self.assertEqual(reduced["previous_remaining"],7)
+
+    def test_tenant_day_consumption_and_expiration_refuse(self):
+        from datetime import timedelta
+        for values in ({"tenant_id":"elsewhere"},{"business_day":"2026-12-25"},{"verified":1},
+                       {"session_cap":False},{"day_cap":5}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.api._x05_bound_witness(self.mandate,self.index,self.account,self.obs | values,self.now)
+        with self.assertRaises(ValueError):
+            self.api._x05_bound_witness(self.mandate,self.index,self.account,self.obs,self.now+timedelta(hours=10))
+        with self.assertRaises(KeyError):
+            self.api._x05_bound_witness(self.mandate,{},self.account,self.obs,self.now)
+
+    def test_duplicate_entries_and_non_objects_refuse(self):
+        for invalid in (b'{"tenant":1,"tenant":2}',b'[]'):
+            with self.assertRaises(ValueError):
+                self.api._x05_decode(invalid)
+
+
+    def test_detached_mandate_and_tampered_index(self):
+        from hashlib import sha256
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            key, document, sidecar, indexed = [root / name for name in ("key","mandate","sig","index")]
+            private = Ed25519PrivateKey.generate()
+            key.write_bytes(private.public_key().public_bytes(Encoding.PEM,PublicFormat.SubjectPublicKeyInfo))
+            indexed.write_text(json.dumps(self.index))
+            self.mandate["eligible_sha256"] = sha256(indexed.read_bytes()).hexdigest()
+            document.write_text(json.dumps(self.mandate))
+            sidecar.write_bytes(private.sign(document.read_bytes()))
+            inputs = (document,sidecar,indexed,key)
+            with patch.object(self.api,"_x05_protected_bytes",side_effect=lambda path,trusted:path.read_bytes()):
+                def read():
+                    identities = tuple(self.api._x05_file_identity(p.lstat()) for p in inputs)
+                    return self.api._x05_read_authority(
+                        *inputs,sha256(document.read_bytes()).hexdigest(),identities)
+                self.assertEqual(read(),(self.mandate,self.index))
+                indexed.write_text("{}")
+                with self.assertRaisesRegex(ValueError,"x05_mandate_changed"):
+                    read()
+                indexed.write_text(json.dumps(self.index))
+                sidecar.write_bytes(b"F"*64)
+                with self.assertRaisesRegex(ValueError,"x05_unsigned_mandate"):
+                    read()
+
+
 if __name__ == '__main__': unittest.main()

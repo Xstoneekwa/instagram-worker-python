@@ -6272,40 +6272,197 @@ def fleet_follow_boundary_local_v1(*, account_id: str, request_id: str,
 
 
 
-def _x05_witness(account_id: str, worker_sha: str) -> dict[str, Any]:
-    """Read the independently published receipt, never a file from Fleet or SQL."""
-    from pathlib import Path
-    from follow60_external_deployment_lock_v2 import STORE, _storage, _trusted
+def _x05_decode(data: bytes) -> dict:
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("x05_ambiguous_receipt")
+        return result
+
+    value = json.loads(data, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError("x05_receipt_type")
+    return value
+
+
+def _x05_mandate_authority(mandate: dict, *, worker: str, registry: str, now: datetime) -> None:
+    fields = {
+        "schema", "operation", "nonce", "issued_at", "expires_at", "worker_sha",
+        "registry_sha256", "project", "catalogue_sha256", "eligible_sha256", "plan_sha256",
+    }
+    if (set(mandate) != fields or mandate["schema"] != "X05_REOPEN_BATCH_V1"
+            or mandate["operation"] != "REOPEN_HISTORIC_FOLLOW"
+            or mandate["worker_sha"] != worker
+            or mandate["registry_sha256"] != registry
+            or not re.fullmatch(r"[0-9a-f]{40}", worker)
+            or not re.fullmatch(r"[0-9a-f]{64}", registry)
+            or not re.fullmatch(r"[a-z0-9]+", mandate["project"])
+            or not re.fullmatch(r"[0-9a-f]{32}", mandate["nonce"])
+            or any(not re.fullmatch(r"[0-9a-f]{64}", mandate[field]) for field in
+                   ("catalogue_sha256", "eligible_sha256", "plan_sha256"))):
+        raise ValueError("x05_mandate_scope")
+    issued = datetime.fromisoformat(mandate["issued_at"])
+    expires = datetime.fromisoformat(mandate["expires_at"])
+    if issued.tzinfo is None or expires.tzinfo is None or not issued <= now < expires:
+        raise ValueError("x05_mandate_validity")
+
+
+def _x05_index_entry(index: dict, account: str, day: str) -> dict:
+    entry = index[account][day]
+    fields = {
+        "tenant_id", "entitlement_sha256", "history_sha256", "valid_until",
+        "previous_day_cap", "previous_session_cap", "previous_remaining", "verified",
+    }
+    if (set(entry) != fields or not re.fullmatch(r"[0-9a-f-]{36}", entry["tenant_id"])
+            or any(not re.fullmatch(r"[0-9a-f]{64}", entry[name]) for name in
+                   ("entitlement_sha256", "history_sha256"))
+            or any(type(entry[name]) is not int or entry[name] < 0 for name in
+                   ("previous_day_cap", "previous_session_cap", "previous_remaining", "verified"))
+            or entry["previous_remaining"] > max(0, entry["previous_day_cap"] - entry["verified"])):
+        raise ValueError("x05_history_scope")
+    return entry
+
+
+def _x05_bound_witness(mandate: dict, index: dict, account: str, observation: dict, now: datetime) -> dict:
+    day = now.astimezone(BUSINESS_TIMEZONE).date().isoformat()
+    historic = _x05_index_entry(index, account, day)
+    expiry = datetime.fromisoformat(historic["valid_until"])
+    if (expiry.tzinfo is None or now >= expiry
+            or observation["account_id"] != account or observation["tenant_id"] != historic["tenant_id"]
+            or observation["business_day"] != day or not observation["epoch"] or not observation["postmaster"]
+            or any(type(observation[name]) is not int or observation[name] < 0
+                   for name in ("verified", "day_cap", "session_cap"))):
+        raise ValueError("x05_observation")
+    debit = observation["verified"] - historic["verified"]
+    remaining = min(
+        historic["previous_remaining"] - debit,
+        min(historic["previous_day_cap"], observation["day_cap"]) - observation["verified"],
+    )
+    if debit < 0 or min(remaining, historic["previous_session_cap"], observation["session_cap"]) <= 0:
+        raise ValueError("x05_no_margin")
+    return {
+        "schema": "X05_REOPEN_V1", "worker_sha": mandate["worker_sha"],
+        "registry_sha256": mandate["registry_sha256"], "observation": observation,
+        "previous_day_cap": historic["previous_day_cap"],
+        "previous_session_cap": historic["previous_session_cap"], "previous_remaining": remaining,
+    }
+
+
+def _x05_protected_bytes(path, trusted) -> bytes:
+    import stat
+
+    trusted(path)
+    if path.resolve(strict=True) != path:
+        raise ValueError("x05_receipt_path")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+        before = os.fstat(handle.fileno())
+        current = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_mode & 0o222
+                or before.st_nlink != 1 or not before.st_flags & stat.UF_IMMUTABLE
+                or _x05_file_identity(before) != _x05_file_identity(current)):
+            raise ValueError("x05_receipt_metadata")
+        result = handle.read()
+        if _x05_file_identity(path.lstat()) != _x05_file_identity(before):
+            raise ValueError("x05_receipt_changed")
+    return result
+
+
+def _x05_file_identity(info) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _x05_read_authority(mandate_path, signature, index_path, key, digest: str, identities: tuple) -> tuple:
+    from follow60_external_deployment_lock_v2 import _trusted
     from follow60_lock_v3 import verify_detached_signature
+
+    mandate_bytes = _x05_protected_bytes(mandate_path, _trusted)
+    if (hashlib.sha256(mandate_bytes).hexdigest() != digest
+            or len(_x05_protected_bytes(signature, _trusted)) != 64
+            or not verify_detached_signature(mandate_path, signature, key)[0]):
+        raise ValueError("x05_unsigned_mandate")
+    mandate = _x05_decode(mandate_bytes)
+    index_bytes = _x05_protected_bytes(index_path, _trusted)
+    if (hashlib.sha256(index_bytes).hexdigest() != mandate["eligible_sha256"]
+            or tuple(_x05_file_identity(path.lstat()) for path in (mandate_path, signature, index_path, key))
+            != identities):
+        raise ValueError("x05_mandate_changed")
+    return mandate, _x05_decode(index_bytes)
+
+
+def _x05_cached_reader():
+    from functools import lru_cache
+
+    return lru_cache(maxsize=8)(_x05_read_authority)
+
+
+_x05_authority_cache = _x05_cached_reader()
+
+
+def _x05_witness(account_id: str, worker_sha: str) -> dict[str, Any]:
+    """Read the independently published witness under a single signed restart mandate."""
+    from pathlib import Path
+    from uuid import UUID
+    from follow60_external_deployment_lock_v2 import STORE, _storage, _trusted
     from phonefarm_runtime_control import DEFAULT_CANONICAL_REGISTRY
 
+    if str(UUID(account_id)) != account_id:
+        raise ValueError("x05_account_identity")
     root = Path(__file__).resolve().parent
-    doc = STORE / "seals" / ("x05-" + hashlib.sha256(account_id.encode()).hexdigest() + ".json")
-    sig = doc.with_suffix(".sig")
+    _storage(root)
     key = root / "docs/governance/FOLLOW60_MAINLINE_LOCK_V3_1_PUBLIC_KEY.pem"
-    if (key.resolve() != key or hashlib.sha256(key.read_bytes()).hexdigest() !=
+    if (key.resolve(strict=True) != key or hashlib.sha256(key.read_bytes()).hexdigest() !=
             "325cadb1c3969550651936a8d60038bb09a295a7494342bbee79a9aff627097f"):
         raise ValueError("x05_trust_anchor")
-    _storage(root)
-    for path in (doc, sig):
-        _trusted(path)
-        if path.resolve() != path or path.stat().st_size > 65536:
-            raise ValueError("x05_untrusted_receipt")
-    raw = doc.read_bytes()
-    if not verify_detached_signature(doc, sig, key)[0] or raw != doc.read_bytes():
-        raise ValueError("x05_unsigned_or_changed")
-
-    def unique(pairs):
-        if len(pairs) != len(dict(pairs)):
-            raise ValueError("x05_ambiguous_receipt")
-        return dict(pairs)
-
-    registry = DEFAULT_CANONICAL_REGISTRY.read_bytes()
-    proof = json.loads(raw, object_pairs_hook=unique)
-    if (proof["schema"] != "X05_REOPEN_V1" or proof["worker_sha"] != worker_sha
-            or proof["registry_sha256"] != hashlib.sha256(registry).hexdigest()
-            or json.loads(registry, object_pairs_hook=unique)["components"]["worker"]["production"]["sha"] != worker_sha):
+    registry_raw = DEFAULT_CANONICAL_REGISTRY.read_bytes()
+    registry = hashlib.sha256(registry_raw).hexdigest()
+    if _x05_decode(registry_raw)["components"]["worker"]["production"]["sha"] != worker_sha:
         raise ValueError("x05_runtime_drift")
+    now = datetime.now(timezone.utc)
+    day = now.astimezone(BUSINESS_TIMEZONE).date().isoformat()
+    store = STORE / "seals" / "reprise-follow"
+    by_registry = store / registry
+    by_day = by_registry / day
+    authorities = store / "mandats"
+    for directory in (store, by_registry, by_day, authorities):
+        _trusted(directory, directory=True, immutable=False)
+    selector_path = by_day / (hashlib.sha256(account_id.encode()).hexdigest() + ".json")
+    selector = _x05_decode(_x05_protected_bytes(selector_path, _trusted))
+    if set(selector) != {"witness_sha256"} or not re.fullmatch(r"[0-9a-f]{64}", selector["witness_sha256"]):
+        raise ValueError("x05_selector")
+    sealed_path = by_day / (selector["witness_sha256"] + ".witness.json")
+    sealed_bytes = _x05_protected_bytes(sealed_path, _trusted)
+    if hashlib.sha256(sealed_bytes).hexdigest() != selector["witness_sha256"]:
+        raise ValueError("x05_witness_identity")
+    sealed = _x05_decode(sealed_bytes)
+    if (set(sealed) != {"mandate_sha256", "independent_sha256", "entitlement_sha256", "proof"}
+            or any(not re.fullmatch(r"[0-9a-f]{64}", sealed[field]) for field in
+                   ("mandate_sha256", "independent_sha256", "entitlement_sha256"))):
+        raise ValueError("x05_witness_scope")
+    mandate_path = authorities / (sealed["mandate_sha256"] + ".json")
+    signature = mandate_path.with_suffix(".sig")
+    index_path = authorities / (sealed["mandate_sha256"] + ".eligible.json")
+    for path in (mandate_path, signature, index_path):
+        _trusted(path)
+    identities = tuple(_x05_file_identity(path.lstat()) for path in (mandate_path, signature, index_path, key))
+    mandate, index = _x05_authority_cache(mandate_path, signature, index_path, key,
+                                         sealed["mandate_sha256"], identities)
+    _x05_mandate_authority(mandate, worker=worker_sha, registry=registry, now=now)
+    if _x05_index_entry(index, account_id, day)["entitlement_sha256"] != sealed["entitlement_sha256"]:
+        raise ValueError("x05_entitlement")
+    independent = _x05_protected_bytes(by_day / (sealed["independent_sha256"] + ".readback.json"), _trusted)
+    if hashlib.sha256(independent).hexdigest() != sealed["independent_sha256"]:
+        raise ValueError("x05_independent_identity")
+    observed = _x05_decode(independent)
+    if (observed["mandate_sha256"] != sealed["mandate_sha256"]
+            or observed["entitlement_sha256"] != sealed["entitlement_sha256"]
+            or observed["observation"] != sealed["proof"]["observation"]
+            or observed["source"]["read_only"] is not True
+            or observed["source"]["catalogue_sha256"] != mandate["catalogue_sha256"]
+            or observed["work_clear"] is not True):
+        raise ValueError("x05_independent_binding")
+    proof = _x05_bound_witness(mandate, index, account_id, observed["observation"], now)
+    if proof != sealed["proof"] or _x05_decode(_x05_protected_bytes(selector_path, _trusted)) != selector:
+        raise ValueError("x05_witness_changed")
     return proof
 
 
