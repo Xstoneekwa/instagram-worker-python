@@ -6466,6 +6466,34 @@ def _x05_witness(account_id: str, worker_sha: str) -> dict[str, Any]:
     return proof
 
 
+def _x05_cycle_witness(account_id: str, request_id: str, run_id: str, attempt_id: int,
+                       worker_sha: str) -> dict[str, Any]:
+    """Read the protected SQL witness for the current execution, without issuing it."""
+    from pathlib import Path
+    from follow60_external_deployment_lock_v2 import _storage
+    from phonefarm_runtime_control import DEFAULT_CANONICAL_REGISTRY
+
+    _storage(Path(__file__).resolve().parent)
+    registry_raw = DEFAULT_CANONICAL_REGISTRY.read_bytes()
+    registry = hashlib.sha256(registry_raw).hexdigest()
+    if _x05_decode(registry_raw)["components"]["worker"]["production"]["sha"] != worker_sha:
+        raise ValueError("x05_runtime_drift")
+    expected = dict(account_id=account_id, request_id=request_id, run_id=run_id, attempt_id=attempt_id,
+                    worker_sha=worker_sha, registry_sha256=registry)
+    result = _request_json("POST", "rpc/x05_cycle_witness_v1", body={"p_input": expected},
+                           max_retries=0, request_timeout=3.0)
+    if (not isinstance(result, dict)
+            or any(type(result.get(k)) is not type(v) or result[k] != v for k, v in expected.items())):
+        raise ValueError("x05_witness_execution_binding")
+    proof = result.get("witness")
+    if (not isinstance(proof, dict)
+            or proof.get("authority") != "X05_CYCLE_POLICY_V1"
+            or not re.fullmatch(r"[0-9a-f]{64}", proof.get("policy_sha256") or "")
+            or proof.get("worker_sha") != worker_sha or proof.get("registry_sha256") != registry):
+        raise ValueError("x05_witness_authority")
+    return proof
+
+
 def x05_follow_boundary(*, identity, account_id: str, request_id: str, run_id: str,
                         spent: int, session_spent: int, remaining: int,
                         recipient: str | None = None, admitted=None):
@@ -6484,7 +6512,8 @@ def x05_follow_boundary(*, identity, account_id: str, request_id: str, run_id: s
                 or remaining == 0):
             raise ValueError("x05_context")
         day = sast_business_day_window()[0]
-        proof = _x05_witness(account_id, identity.worker_sha)
+        witness_binding = (account_id, request_id, run_id, identity.attempt_id, identity.worker_sha)
+        proof = _x05_cycle_witness(*witness_binding)
         obs = proof["observation"]
         if (proof.get("schema") != "X05_REOPEN_V1" or proof.get("worker_sha") != identity.worker_sha
                 or obs.get("account_id") != account_id or obs.get("business_day") != day
@@ -6524,7 +6553,7 @@ def x05_follow_boundary(*, identity, account_id: str, request_id: str, run_id: s
                        or k not in result for k, v in expected.items())
                 or result.get("epoch") != obs["epoch"] or result.get("business_day") != day
                 or type(result.get("remaining")) is not int or not 0 < result["remaining"] <= room
-                or sast_business_day_window()[0] != day or _x05_witness(account_id, identity.worker_sha) != proof):
+                or sast_business_day_window()[0] != day or _x05_cycle_witness(*witness_binding) != proof):
             raise ValueError("x05_unconfirmed")
         return binding
     except Exception as exc:

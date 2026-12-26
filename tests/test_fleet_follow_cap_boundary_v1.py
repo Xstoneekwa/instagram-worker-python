@@ -137,7 +137,8 @@ class X05BoundaryTests(unittest.TestCase):
             self.addCleanup(control.stop)
             return control.start()
         replace("log")
-        self.witness=replace("_x05_witness",return_value=self.proof)
+        self.cycle_reader = api._x05_cycle_witness
+        self.witness=replace("_x05_cycle_witness",return_value=self.proof)
         self.fleet=replace("fleet_follow_boundary_local_v1",return_value=None)
         self.rpc=replace("_request_json",side_effect=send)
 
@@ -164,6 +165,41 @@ class X05BoundaryTests(unittest.TestCase):
         self.witness.side_effect=FileNotFoundError()
         self.assertIsNone(self.check())
         self.rpc.assert_not_called()
+
+    def test_cycle_reader_binds_sql_proof_to_current_execution_and_registry(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import follow60_external_deployment_lock_v2 as seal
+        import json
+        import phonefarm_runtime_control as runtime
+
+        with TemporaryDirectory() as directory:
+            registry = Path(directory) / "registry.json"
+            registry.write_text(json.dumps({"components": {"worker": {"production": {"sha": self.ident.worker_sha}}}}))
+            digest = sha256(registry.read_bytes()).hexdigest()
+            binding = dict(account_id="a", request_id="q", run_id="r", attempt_id=1,
+                           worker_sha=self.ident.worker_sha, registry_sha256=digest)
+            proof = dict(self.proof, authority="X05_CYCLE_POLICY_V1", policy_sha256="e"*64, registry_sha256=digest)
+            with patch.object(runtime,"DEFAULT_CANONICAL_REGISTRY",registry), patch.object(seal,"_storage"), \
+                 patch.object(self.api,"_x05_cycle_witness",new=self.cycle_reader), \
+                 patch.object(self.api,"_request_json") as rpc:
+                rpc.return_value = dict(binding,witness=proof)
+                self.assertEqual(self.api._x05_cycle_witness("a","q","r",1,self.ident.worker_sha),proof)
+                rpc.assert_called_once_with("POST","rpc/x05_cycle_witness_v1",body={"p_input":binding},
+                                            max_retries=0,request_timeout=3.0)
+                for key,value in (("account_id","other"),("request_id","other"),("run_id","other"),
+                                  ("attempt_id",True),("registry_sha256","9"*64)):
+                    rpc.return_value = dict(binding,witness=proof)
+                    rpc.return_value[key] = value
+                    with self.assertRaises(ValueError):
+                        self.api._x05_cycle_witness("a","q","r",1,self.ident.worker_sha)
+                for key,value in (("authority","X05_REOPEN_BATCH_V1"),("policy_sha256",""),
+                                  ("worker_sha","9"*40),("registry_sha256","9"*64)):
+                    rpc.return_value = dict(binding,witness=dict(proof,**{key:value}))
+                    with self.assertRaises(ValueError):
+                        self.api._x05_cycle_witness("a","q","r",1,self.ident.worker_sha)
 
     def test_no_tap_with_changed_proof_or_lease(self):
         entry=self.check()
